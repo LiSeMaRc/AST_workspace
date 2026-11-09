@@ -5,3 +5,5 @@ scikit-learn>=1.4
 statsmodels>=0.14
 matplotlib>=3.8
 ipykernel>=6.29
+pyarrow>=26.0.1
+plotly>=7.1.0
