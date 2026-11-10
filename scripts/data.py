@@ -3,7 +3,7 @@ from typing import List, Any
 
 
 def delete_irrelevant_columns(df : pd.DataFrame, columns : List[str]) -> pd.DataFrame :
-    return df.drop(columns)
+    return df.drop(columns = columns)
 
 def impute_median(df : pd.DataFrame, columns : List[str ]) -> pd.DataFrame :
     flags = df[columns].isna().add_suffix("_impute_flag")
@@ -21,4 +21,4 @@ def create_mean_df(df: pd.DataFrame, ID: list[str], col_to_mean: list[str]) -> p
     others = [c for c in df.columns if c not in keys and c not in col_to_mean]
 
     agg = {c: "mean" for c in col_to_mean} | {c: "last" for c in others}
-    return df.sort_values("year").groupby(keys).agg(agg)
+    return df.sort_values("year").groupby(keys).agg(agg).reset_index()
