@@ -23,8 +23,8 @@ COLORWAY = ["#7a1f3d", "#d4889b", "#5b3a80", "#b9a3d6", "#8c8c8c"]
 # Sequential (magnitudes): almost white -> rose -> burgundy -> deep purple, lightness always decreasing
 SEQ = ["#fbf0f3", "#ecbfca", "#d4889b", "#b0506f", "#7a1f3d", "#4a1a4f"]
 
-# Diverging (deviations, correlations, ln intensity): slate blue (negative) -> light grey (0) -> burgundy (positive)
-DIV = ["#2e4a62", "#7e9bb3", "#f5f5f5", "#d4889b", "#7a1f3d"]
+# Diverging (deviations): slate blue (negative) -> light grey (0) -> burgundy (positive)
+DIV = ["#2f5d62", "#8fb3b0", "#f5f5f5", "#d4889b", "#7a1f3d"]  # teal -> light grey -> burgundy
 
 GREY_LINE = "#9a9994"   # axes, ticks, reference lines
 GREY_GRID = "#eeeeec"   # light horizontal grid

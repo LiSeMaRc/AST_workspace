@@ -1,5 +1,7 @@
 import pandas as pd
 import numpy as np
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
 from typing import List, Any
 
 #========================================================
@@ -77,3 +79,147 @@ def concentration_curve(s: pd.Series) -> pd.DataFrame:
         "pairs": np.linspace(0, 1, len(v) + 1),
         "value": np.concatenate([[0], np.cumsum(v)]) / v.sum(),
     })
+
+def country_aggregates(flows: pd.DataFrame, side: str, gdp_col: str, target:str) -> pd.DataFrame:
+    """Aggregate directed flows by exporter or by importer.
+
+    Parameters
+    ----------
+    flows : pd.DataFrame
+        Directed flows with TARGET, a boolean `zero` column and GDP columns.
+    side : str
+        Grouping column: "iso3_o" (exporters) or "iso3_d" (importers).
+    gdp_col : str
+        GDP column of the same side: "gdp_o" or "gdp_d".
+    target : str
+        Column of the flow value to aggregate.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per country with total trade value, share of zero flows and GDP.
+    """
+    return (flows
+        .groupby(side)
+        .agg(
+            value=(target, "sum"),
+            zero_share=("zero", "mean"),  # every country has 200 partners
+            gdp=(gdp_col, "first"),       # unilateral variable, constant within country
+        )
+    )
+
+def top_share(values: pd.Series, k: int) -> float:
+    """Share of the total held by the k largest values.
+
+    Parameters
+    ----------
+    values : pd.Series
+        Non-negative values, one per country.
+    k : int
+        Number of largest values.
+
+    Returns
+    -------
+    float
+        Share of the total held by the k largest values.
+    """
+    return values.nlargest(k).sum() / values.sum()
+
+
+def gini(values: pd.Series) -> float:
+    """Gini coefficient (0 = equal, 1 = everything in one unit).
+
+    Parameters
+    ----------
+    values : pd.Series
+        Non-negative values, one per country.
+
+    Returns
+    -------
+    float
+        Gini coefficient, equal to 2 x area under the concentration curve - 1.
+    """
+    v = np.sort(values.to_numpy(dtype=float))
+    n = v.size
+    return 2 * np.sum(np.arange(1, n + 1) * v) / (n * v.sum()) - (n + 1) / n
+
+
+def value_concentration(values: pd.Series) -> dict:
+    """Top-5 share, top-10 share and Gini of a country-level variable.
+
+    Parameters
+    ----------
+    values : pd.Series
+        Non-negative values, one per country.
+
+    Returns
+    -------
+    dict
+        Keys "top5", "top10", "gini".
+    """
+    return {"top5": top_share(values, 5), "top10": top_share(values, 10), "gini": gini(values)}
+
+
+def zero_stats(zero_share: pd.Series) -> dict:
+    """Distribution of the share of zero flows across countries.
+
+    Parameters
+    ----------
+    zero_share : pd.Series
+        Share of zero flows, one per country.
+
+    Returns
+    -------
+    dict
+        Keys "zero_p10", "zero_median", "zero_p90", "n_no_zero".
+    """
+    return {
+        "zero_p10": zero_share.quantile(0.10),
+        "zero_median": zero_share.median(),
+        "zero_p90": zero_share.quantile(0.90),
+        "n_no_zero": (zero_share == 0).sum(),  # countries trading with all 200 partners
+    }
+
+def size_fit(agg: pd.DataFrame) -> pd.DataFrame:
+    """Fit ln trade on ln GDP across countries and keep the residual.
+
+    Parameters
+    ----------
+    agg : pd.DataFrame
+        Country aggregates with "value" (trade) and "gdp", both in thousands USD.
+
+    Returns
+    -------
+    pd.DataFrame
+        agg with ln_gdp, ln_trade and resid (ln trade minus its fitted value).
+    """
+    return (agg
+        .assign(ln_gdp=lambda d: np.log(d["gdp"]),
+                ln_trade=lambda d: np.log(d["value"]))
+        .assign(resid=lambda d: smf.ols("ln_trade ~ ln_gdp", data=d).fit().resid)
+    )
+
+def residualise(pos: pd.DataFrame, y: str, controls: list, with_fe: bool = False):
+    """
+    Residuals of the OLS of a column of `pos` on a constant, controls and optionally exporter and importer fixed effects.
+
+    Parameters
+    ----------
+    pos : pd.DataFrame
+        DataFrame with the dependent variable, the controls and optionally the exporter and importer dummies.
+    y : str
+        Column of `pos` used as dependent variable.
+    controls : list of str
+        Columns of `pos` used as regressors.
+    with_fe : bool, default False
+        Whether to add the exporter and importer dummies `fe`.
+
+    Returns
+    -------
+    pd.Series
+        OLS residuals, indexed like `pos`.
+    """
+    # Exporter and importer dummies (one of each dropped)
+    fe = pd.get_dummies(pos[["iso3_o", "iso3_d"]], drop_first=True, dtype=float)
+    X = pd.concat([pos[controls], fe], axis=1) if with_fe else pos[controls]
+    return sm.OLS(pos[y], sm.add_constant(X)).fit().resid
