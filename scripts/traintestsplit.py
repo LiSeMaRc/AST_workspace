@@ -1,0 +1,89 @@
+import pandas as pd
+import numpy as np
+from typing import List
+from sklearn.model_selection import GroupShuffleSplit
+
+
+class TrainTestSplit :
+    def __init__(self, data : pd.DataFrame, n = -1, seed = None):
+        # Initialization of default values
+        if seed is None :
+            seed = np.random.SeedSequence().entropy
+        self.seed = seed
+        self.rng = np.random.default_rng(seed)
+        nb_countries = len(data["iso3_d"].unique())
+        if n == -1 :
+            n = nb_countries//10
+        self.n = n
+
+        # Actual train test split
+        countries_list = data["iso3_d"].unique()
+        test_countries = self.rng.choice(countries_list, size = self.n, replace = False)
+
+        destination_test = data["iso3_d"].isin(test_countries)
+        origin_test = data["iso3_o"].isin(test_countries)
+
+        self.train_mask = ~(destination_test | origin_test)
+        self.test_B_mask = destination_test ^ origin_test
+        self.test_C_mask = destination_test & origin_test
+
+        self.train_data = None
+        self.test_B_data = None
+        self.test_C_data = None
+        self.data = data
+
+    def train(self):
+        if self.train_data is None:
+            self.train_data = self.data[self.train_mask]
+        return self.train_data
+
+    def test_B(self):
+        if self.test_B_data is None:
+            self.test_B_data = self.data[self.test_B_mask]
+        return self.test_B_data
+
+    def test_C(self):
+        if self.test_C_data is None:
+            self.test_C_data = self.data[self.test_C_mask]
+        return self.test_C_data
+
+    def train_test_split(self, features : List, target = "tradeflow_baci", split_type = "B"):
+        train_df = self.train()
+        X_train = train_df[features]
+        y_train = train_df[target]
+        if split_type == "B":
+            test_df = self.test_B()
+        elif split_type == "C":
+            test_df = self.test_C()
+        else : 
+            raise InvalidSplitType
+        X_test = test_df[features]
+        y_test = test_df[target]
+        return X_train,X_test,y_train,y_test 
+
+    @classmethod
+    def train_test_split_A(cls, data, features, target="tradeflow_baci",
+                           test_size=0.2, seed=None):
+        # Unordered pair id: X_ij and X_ji get the same id,
+        # so both directions of a pair end up in the same set
+        o, d = data["iso3_o"], data["iso3_d"]
+        pair_id = np.where(o < d, o + "_" + d, d + "_" + o)
+
+        # One random split in which each pair is entirely in train or entirely in test
+        splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+        train_idx, test_idx = next(splitter.split(data, groups=pair_id))
+
+        train_df = data.iloc[train_idx]
+        test_df = data.iloc[test_idx]
+        return train_df[features], test_df[features], train_df[target], test_df[target]
+
+class InvalidSplitType(Exception):
+    pass
+
+    
+
+
+
+        
+ 
+        
