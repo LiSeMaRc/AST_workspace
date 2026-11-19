@@ -2,10 +2,11 @@ import pandas as pd
 import numpy as np
 from typing import List
 from sklearn.model_selection import GroupShuffleSplit
+from .data import impute_median
 
 
 class TrainTestSplit :
-    def __init__(self, data : pd.DataFrame, n = -1, seed = None):
+    def __init__(self, data: pd.DataFrame, n=-1, seed=None, median_cols=None):          
         # Initialization of default values
         if seed is None :
             seed = np.random.SeedSequence().entropy
@@ -27,27 +28,35 @@ class TrainTestSplit :
         self.test_B_mask = destination_test ^ origin_test
         self.test_C_mask = destination_test & origin_test
 
-        self.train_data = None
+
+        self.data = data
+        self.median_cols = median_cols or []
+
+        # Medians learned on the training set only
+        self.train_data, self.medians = impute_median(self.data[self.train_mask], self.median_cols)
         self.test_B_data = None
         self.test_C_data = None
-        self.data = data
 
     def train(self):
         if self.train_data is None:
             self.train_data = self.data[self.train_mask]
         return self.train_data
 
+    def _test(self, mask):
+        df, _ = impute_median(self.data[mask], self.median_cols, self.medians)  # training medians
+        return df
+
     def test_B(self):
         if self.test_B_data is None:
-            self.test_B_data = self.data[self.test_B_mask]
+            self.test_B_data = self._test(self.test_B_mask)
         return self.test_B_data
 
     def test_C(self):
         if self.test_C_data is None:
-            self.test_C_data = self.data[self.test_C_mask]
+            self.test_C_data = self._test(self.test_C_mask)
         return self.test_C_data
 
-    def train_test_split(self, features : List, target = "tradeflow_baci", split_type = "B"):
+    def train_test_split(self, features : List[str], target : str = "tradeflow_baci", split_type = "B"):
         train_df = self.train()
         X_train = train_df[features]
         y_train = train_df[target]
@@ -63,7 +72,7 @@ class TrainTestSplit :
 
     @classmethod
     def train_test_split_A(cls, data, features, target="tradeflow_baci",
-                           test_size=0.2, seed=None):
+                           test_size=0.2, seed=None, columns_to_impute = None):
         # Unordered pair id: X_ij and X_ji get the same id,
         # so both directions of a pair end up in the same set
         o, d = data["iso3_o"], data["iso3_d"]
@@ -74,15 +83,21 @@ class TrainTestSplit :
         train_idx, test_idx = next(splitter.split(data, groups=pair_id))
 
         train_df = data.iloc[train_idx]
+        columns_to_impute = columns_to_impute or []
+        train_df, medians = impute_median(train_df, columns_to_impute)
         test_df = data.iloc[test_idx]
+        test_df, _ = impute_median(test_df, columns_to_impute, medians)
         return train_df[features], test_df[features], train_df[target], test_df[target]
 
 class InvalidSplitType(Exception):
     pass
 
+class InvalidImputeType(Exception):
+    pass
+
     
-
-
+class DuplicateImputeType(Exception):
+    pass
 
         
  

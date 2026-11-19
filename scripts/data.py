@@ -11,9 +11,11 @@ from typing import List, Any
 def delete_irrelevant_columns(df : pd.DataFrame, columns : List[str]) -> pd.DataFrame :
     return df.drop(columns = columns)
 
-def impute_median(df : pd.DataFrame, columns : List[str ]) -> pd.DataFrame :
+def impute_median(df: pd.DataFrame, columns: List[str], medians: pd.Series | None = None):
+    if medians is None:                      # fitting: compute medians on this df (the training set)
+        medians = df[columns].median()
     flags = df[columns].isna().add_suffix("_impute_flag")
-    return df.fillna(df[columns].median()).join(flags)
+    return df.fillna(medians).join(flags), medians
 
 def impute_arbirtrary(df : pd.DataFrame, columns : List[str], value : Any) -> pd.DataFrame :
     flags = df[columns].isna().add_suffix("_impute_flag")
