@@ -99,6 +99,39 @@ class InvalidImputeType(Exception):
 class DuplicateImputeType(Exception):
     pass
 
-        
+
+
+def make_splits(data, cols, target, median_cols, seed, n=-1, test_size=0.2):
+    """Build the train / test sets of designs A, B and C for one seed.
+
+    Parameters
+    ----------
+    data : pd.DataFrame
+        Full dataset of directed pairs.
+    cols : list[str]
+        Columns kept in X (features, FE dummies, country codes).
+    target : str
+        Name of the target column.
+    median_cols : list[str]
+        Columns imputed with training medians.
+    seed : int
+        Random seed for the pair split (A) and the country draw (B, C).
+    n : int, default -1
+        Number of held-out countries in B and C (-1: 10% of countries).
+    test_size : float, default 0.2
+        Share of unordered pairs held out in design A.
+
+    Returns
+    -------
+    splits : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        For each design "A", "B", "C": (X_train, X_test, y_train, y_test).
+    """
+    ts = TrainTestSplit(data, n=n, seed=seed, median_cols=median_cols)
+    return {
+        "A": TrainTestSplit.train_test_split_A(data, cols, target, test_size=test_size,
+                                               seed=seed, columns_to_impute=median_cols),
+        "B": ts.train_test_split(cols, target, split_type="B"),
+        "C": ts.train_test_split(cols, target, split_type="C"),
+    }
  
         
