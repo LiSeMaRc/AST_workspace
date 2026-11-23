@@ -173,3 +173,47 @@ def summarise_splits(splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Seri
                          subfolder=subfolder, label=f"tab:split_summary_{seed}",
                          index=False, print_code=False)
     return summary
+
+
+def design_folds(
+    X: pd.DataFrame, 
+    design: str, 
+    n_folds: int = 5,
+    seed: int | None = None
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Cross-validation folds inside a training set, built like the test split of each design.
+
+    Parameters
+    ----------
+    X : pd.DataFrame
+        Training data with columns "iso3_o" and "iso3_d".
+    design : str
+        "A": folds of unordered pairs (both directions in the same fold).
+        "B" or "C": folds of countries; validation = pairs involving a held-out country,
+        train = pairs involving none.
+    n_folds : int, default 5
+        Number of folds.
+    seed : int, optional
+        Random seed for the assignment of pairs or countries to folds.
+
+    Returns
+    -------
+    folds : list[tuple[np.ndarray, np.ndarray]]
+        (train, validation) row positions for each fold, usable as `cv=` in scikit-learn.
+
+    Notes
+    -----
+    TODO: medians are imputed on the whole training set before CV, so validation folds
+    slightly leak into the imputation. Not corrected for now.
+    """
+    # Unordered pair for design A
+    o, d = X["iso3_o"], X["iso3_d"]
+    pair = pd.Series(np.where(o < d, o + "_" + d, d + "_" + o), index=X.index)
+    units = pair.unique() if design == "A" else o.unique()
+
+    # Shuffle the units, cut them into n_folds disjoint groups, hold out one group per fold
+    folds = []
+    for group in np.array_split(np.random.default_rng(seed).permutation(units), n_folds):
+        val = (pair.isin(group) if design == "A" else o.isin(group) | d.isin(group)).values
+        folds.append((np.where(~val)[0], np.where(val)[0]))
+    return folds
