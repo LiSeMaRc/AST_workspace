@@ -3,6 +3,7 @@ import numpy as np
 from typing import List
 from sklearn.model_selection import GroupShuffleSplit
 from .data import impute_median
+from .utils import save_latex_table
 
 
 class TrainTestSplit :
@@ -101,7 +102,9 @@ class DuplicateImputeType(Exception):
 
 
 
-def make_splits(data, cols, target, median_cols, seed, n=-1, test_size=0.2):
+def make_splits(data: pd.DataFrame, cols: list[str], target: str, median_cols: list[str],
+                seed: int, n: int = -1, test_size: float = 0.2
+                ) -> dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]:
     """Build the train / test sets of designs A, B and C for one seed.
 
     Parameters
@@ -133,5 +136,40 @@ def make_splits(data, cols, target, median_cols, seed, n=-1, test_size=0.2):
         "B": ts.train_test_split(cols, target, split_type="B"),
         "C": ts.train_test_split(cols, target, split_type="C"),
     }
- 
-        
+
+
+def summarise_splits(splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+                     total_trade: float, subfolder: str | None = None,
+                     seed: int | None = None, save: bool = False) -> pd.DataFrame:
+    """Size, share of zeros and share of world trade of each train/test set.
+
+    Parameters
+    ----------
+    splits : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), as returned by make_splits.
+    total_trade : float
+        Total world trade, used to compute each set's share.
+    subfolder : str, optional
+        Output subfolder for the saved table.
+    seed : int, optional
+        Seed of the split, used in the saved table's name and caption.
+    save : bool, default False
+        Whether to save the summary as a LaTeX table.
+
+    Returns
+    -------
+    summary : pd.DataFrame
+        One row per (design, set) with n_pairs, share_zero and share_trade.
+    """
+    summary = pd.DataFrame(
+        [{"design": k, "set": s, "n_pairs": len(y),
+          "share_zero": (y == 0).mean(), "share_trade": y.sum() / total_trade}
+         for k, (_, _, y_tr, y_te) in splits.items()
+         for s, y in [("train", y_tr), ("test", y_te)]]
+    ).round(3)
+    if save:
+        save_latex_table(summary, name=f"split_summary_{seed}",
+                         caption=f"Size, share of zeros and share of world trade of each set (seed {seed}).",
+                         subfolder=subfolder, label=f"tab:split_summary_{seed}",
+                         index=False, print_code=False)
+    return summary

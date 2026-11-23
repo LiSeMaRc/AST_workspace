@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 from sklearn.metrics import (mean_poisson_deviance, d2_tweedie_score, mean_squared_error, mean_absolute_error, roc_auc_score, log_loss, brier_score_loss, accuracy_score)
 
-def evaluate(y, y_pred):
+def evaluate(y: pd.Series, y_pred: np.ndarray) -> dict[str, float]:
     """Compute out-of-sample metrics for predicted trade flows.
 
     Parameters
@@ -15,7 +15,8 @@ def evaluate(y, y_pred):
     Returns
     -------
     metrics : dict[str, float]
-        Poisson deviance, D2, RMSE, MAE, RMSE on log1p, Spearman correlation.
+        Poisson deviance, D2, RMSE, MAE, RMSLE, Spearman correlation, and, if the
+        test set contains zeros, AUC for trade > 0 and share of predicted trade on zeros.
     """
     metrics = {
         "poisson_dev": mean_poisson_deviance(y, y_pred),
@@ -29,8 +30,8 @@ def evaluate(y, y_pred):
     if (y == 0).any():
         metrics["auc_trade"] = roc_auc_score(y > 0, y_pred)
         metrics["share_pred_on_zeros"] = y_pred[y.values == 0].sum() / y_pred.sum()
-
     return metrics
+
 
 def evaluate_participation(y, p):
     """Compute out-of-sample metrics for the predicted probability of trading.
