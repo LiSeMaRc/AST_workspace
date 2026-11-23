@@ -1,13 +1,14 @@
 import pandas as pd
 import numpy as np
 
-from sklearn.linear_model import PoissonRegressor
+from sklearn.linear_model import PoissonRegressor, LogisticRegression
 from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.base import clone
+
 from scripts.traintestsplit import design_folds
-
-
+from scripts.evaluation import evaluate
 
 #===========================================================
 # Poisson GLM
@@ -128,3 +129,78 @@ def fit_pred_ridge(splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series
         # Predict with best_estimator_ (test data scaled with the training mean and std)
         preds[name] = searches[name].predict(X_te[feats])
     return searches, preds
+
+
+
+def fit_pred_logit(
+    splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    specs: dict[str, tuple[str, list[str]]],
+    C: float = 1.0
+    ) -> tuple[dict[str, Pipeline], dict[str, np.ndarray]]:
+    """Fit a logistic regression of P(trade > 0) for each specification and predict on the matching test set.
+
+    Parameters
+    ----------
+    splits : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), for one seed.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list).
+    C : float, default 1.0
+        Inverse L2 penalty strength on standardised features (weak penalty, avoids separation).
+
+    Returns
+    -------
+    models : dict[str, Pipeline]
+        Fitted pipeline (scaler + logit) of each specification.
+    probs : dict[str, np.ndarray]
+        Predicted probability of trading on all test pairs of each specification.
+    """
+    # Standardise, then penalised logit: the penalty treats all coefficients alike
+    logit = Pipeline([("scale", StandardScaler()),
+                      ("logit", LogisticRegression(C=C, solver="newton-cholesky", max_iter=1000))])
+
+    models, probs = {}, {}
+    for name, (design, feats) in specs.items():
+        X_tr, X_te, y_tr, _ = splits[design]
+        models[name] = clone(logit).fit(X_tr[feats], y_tr > 0)
+        probs[name] = models[name].predict_proba(X_te[feats])[:, 1]  # column 1 = P(trade > 0)
+    return models, probs
+
+
+
+def compute_rob_check(
+    split: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    specs: dict[str, tuple[str, list[str]]],
+    ridge_specs: dict[str, tuple[str, list[str]]],
+    alphas: np.ndarray,
+    seed: int
+    ) -> pd.DataFrame:
+    """Fit PPML, ridge PPML and the two-part model on one split and evaluate them on its test sets.
+
+    Parameters
+    ----------
+    split : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), for one seed.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list), for PPML and the two-part model.
+    ridge_specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list) for ridge, with the same names as specs.
+    alphas : np.ndarray
+        Grid of ridge penalty strengths.
+    seed : int
+        Seed for the ridge CV folds.
+
+    Returns
+    -------
+    metrics : pd.DataFrame
+        One row per (model, design), one column per metric.
+    """
+    y_te = {n: split[d][3] for n, (d, _) in specs.items()}
+    _, p_ppml = fit_pred_ppml(split, specs)
+    _, p_ridge = fit_pred_ridge(split, ridge_specs, alphas, seed=seed)  # CV rerun on each split
+    _, p_logit = fit_pred_logit(split, specs)
+    _, p_pos = fit_pred_ppml(split, specs, positive_only=True)
+    preds_split = {"PPML": p_ppml, "Ridge (full)": p_ridge,
+                   "Two-part": {n: p_logit[n] * p_pos[n] for n in specs}}
+    return pd.concat({m: pd.DataFrame({n: evaluate(y_te[n], p[n]) for n in specs}).T
+                      for m, p in preds_split.items()}, names=["model", "design"])
