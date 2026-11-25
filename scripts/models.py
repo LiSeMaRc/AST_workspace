@@ -1,3 +1,4 @@
+
 import pandas as pd
 import numpy as np
 
@@ -6,6 +7,7 @@ from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.base import clone
+from sklearn.ensemble import RandomForestRegressor
 
 from scripts.traintestsplit import design_folds
 from scripts.evaluation import evaluate
@@ -204,3 +206,76 @@ def compute_rob_check(
                    "Two-part": {n: p_logit[n] * p_pos[n] for n in specs}}
     return pd.concat({m: pd.DataFrame({n: evaluate(y_te[n], p[n]) for n in specs}).T
                       for m, p in preds_split.items()}, names=["model", "design"])
+
+
+#===========================================================
+# Random Forest
+#===========================================================
+
+class PoissonRandomForest(RandomForestRegressor):
+    def predict(self, X, *args, **kwargs):
+        return np.clip(super().predict(X, *args, **kwargs), 1e-6, None)
+
+
+def fit_pred_rf(splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+                   specs: dict[str, tuple[str, list[str]]], param_grid: dict[str,list], n_estimators: int = 300,
+                   n_folds: int = 5, seed: int | None = None
+                   ) -> tuple[dict[str, GridSearchCV], dict[str, np.ndarray]]:
+    """Tune a Poisson random forest by design-specific CV, refit on the training set and predict the test set.
+
+    Parameters
+    ----------
+    splits : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), as returned by make_splits.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list). Designs B and C share the same
+        training set, so a B and a C spec with the same features share one fitted search
+        (in either order).
+    param_grid : dict[str, list]
+        Hyperparameters to tune -> values to try, e.g.
+        {"max_features": [0.33, 0.5, 1.0], "min_samples_leaf": [1, 5, 20, 50]}.
+    n_estimators : int, default 300
+        Number of trees in each forest (fixed, not tuned).
+    n_folds : int, default 5
+        Number of CV folds.
+    seed : int, optional
+        Seed for the CV folds and the forests.
+
+    Returns
+    -------
+    searches : dict[str, GridSearchCV]
+        Fitted grid search of each spec (best hyperparameters in best_params_, CV scores
+        in cv_results_, forest refitted on the whole training set in best_estimator_).
+    preds : dict[str, np.ndarray]
+        Test predictions of each spec (strictly positive: clipped at 1e-6 by PoissonRandomForest).
+
+    Notes
+    -----
+    The country codes (iso3_o, iso3_d) must be in X_train, because design_folds uses them
+    to build the folds, but the forests are fitted on the listed features only.
+    """
+    default_forest = PoissonRandomForest(n_estimators=n_estimators, criterion="poisson",random_state=seed)
+    searches, preds = {}, {}
+    cache = {}
+    for name, (design, feats) in specs.items():
+        X_tr, X_te, y_tr, _ = splits[design]
+        feats_tup = tuple(feats)
+        if design == "C" and cache.get(("B",feats_tup)):
+            searches[name] = cache[("B",feats_tup)]
+        elif design == "B" and cache.get(("C",feats_tup)):
+            searches[name] = cache[("C",feats_tup)]
+
+        else:
+            searches[name] = GridSearchCV(
+                default_forest, param_grid, cv=design_folds(X_tr, design, n_folds, seed),
+                scoring="neg_mean_poisson_deviance",  # sklearn maximises: negated deviance
+                n_jobs=-1
+            ).fit(X_tr[feats], y_tr)
+            cache[(design, feats_tup)] = searches[name]
+        # Predict with best_estimator_ 
+        preds[name] = searches[name].predict(X_te[feats])
+    return searches, preds
+            
+
+
+        
