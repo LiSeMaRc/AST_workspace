@@ -56,3 +56,59 @@ def evaluate_participation(y, p):
         "accuracy": accuracy_score(d, p >= 0.5),
         "share_positive": d.mean(),  # accuracy of always predicting "trade"
     }
+
+#===========================================================
+# Comparison with a baseline model
+#===========================================================
+
+# Direction of each metric returned by `evaluate`
+HIGHER_IS_BETTER = ["D2", "spearman", "auc_trade"]
+LOWER_IS_BETTER = ["poisson_dev", "rmse", "mae", "rmsle", "share_pred_on_zeros"]
+# Metrics in the units of trade: only comparable within a design, so compared in relative terms
+LEVEL_METRICS = ["poisson_dev", "rmse", "mae"]
+
+
+def compare_to_baseline(metrics: pd.DataFrame, baseline: str = "PPML") -> pd.DataFrame:
+    """Gap of each model with a baseline model, computed within each design (and seed, if any).
+
+    Parameters
+    ----------
+    metrics : pd.DataFrame
+        One row per model and design, one column per metric (as returned by `evaluate`).
+        The index must have a "model" level; its other levels (e.g. "design", or "seed"
+        and "design") identify the test set. Example: index (model, design), as in the
+        saved file ppml_models_metrics_seed42.csv.
+    baseline : str, default "PPML"
+        Value of the "model" level used as the reference.
+
+    Returns
+    -------
+    gaps : pd.DataFrame
+        Same index and columns as `metrics`, without the baseline rows. Positive values
+        mean better than the baseline:
+        - level metrics (poisson_dev, rmse, mae): relative gap, e.g. 0.25 = 25% lower;
+        - other metrics: absolute gap, e.g. 0.04 = D2 higher by 0.04.
+        NaN where the baseline has no row for that test set, or for unknown metrics.
+
+    Notes
+    -----
+    Comparisons are always made on the same test set: a model in design B is compared with
+    the baseline in design B, never with another design.
+    """
+    if baseline not in metrics.index.get_level_values("model"):
+        raise ValueError(f"Baseline {baseline!r} not found in the 'model' level of the index.")
+
+    # Baseline row of each test set, repeated for every model evaluated on that test set
+    others = metrics.drop(index=baseline, level="model")
+    base = metrics.xs(baseline, level="model").reindex(others.index.droplevel("model"))
+    base.index = others.index
+
+    # +1 if higher is better, -1 if lower is better (NaN for unknown metrics)
+    sign = pd.Series({c: 1.0 if c in HIGHER_IS_BETTER else -1.0 if c in LOWER_IS_BETTER else np.nan
+                      for c in metrics.columns})
+
+    # Difference with the baseline: relative for level metrics, absolute otherwise
+    gaps = others - base
+    level_cols = [c for c in LEVEL_METRICS if c in gaps.columns]
+    gaps[level_cols] = gaps[level_cols] / base[level_cols]
+    return gaps * sign
