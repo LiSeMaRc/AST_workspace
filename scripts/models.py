@@ -1,13 +1,16 @@
 
 import pandas as pd
 import numpy as np
+import time
 
 from sklearn.linear_model import PoissonRegressor, LogisticRegression
-from sklearn.model_selection import GridSearchCV
+from sklearn.model_selection import GridSearchCV, ParameterGrid
+from xgboost import XGBRegressor, XGBClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.base import clone
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_poisson_deviance, log_loss
 
 from scripts.traintestsplit import design_folds
 from scripts.evaluation import evaluate
@@ -278,4 +281,291 @@ def fit_pred_rf(splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, p
             
 
 
-        
+
+#===========================================================
+# Boosting (XGBoost)
+#===========================================================
+
+def ppml_log_pred(X_fit: pd.DataFrame, y_fit: pd.Series, X_new: list[pd.DataFrame],
+                  feats: list[str]) -> list[np.ndarray]:
+    """Fit unpenalised PPML and return its linear predictor on new data (starting margin of the hybrid model).
+
+    Parameters
+    ----------
+    X_fit : pd.DataFrame
+        Rows used to estimate beta.
+    y_fit : pd.Series
+        Flows of these rows.
+    X_new : list[pd.DataFrame]
+        Data sets on which the linear predictor is computed.
+    feats : list[str]
+        PPML features.
+
+    Returns
+    -------
+    margins : list[np.ndarray]
+        ln of the PPML prediction (x'beta, intercept included) for each data set of X_new.
+    """
+    ppml = PoissonRegressor(alpha=0, solver="newton-cholesky", max_iter=1000).fit(X_fit[feats], y_fit)
+    return [np.log(ppml.predict(X[feats])) for X in X_new]
+
+def prep_boost_data(
+    split: tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series],
+    design: str,
+    task: str = "poisson",
+    positive_only: bool = False,
+    n_folds: int = 5,
+    cat_cols: list[str] = ("iso3_o", "iso3_d"),
+    seed: int | None = None
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, list[tuple[np.ndarray, np.ndarray]]]:
+    """Select training rows and target, build the CV folds, and encode country codes as categories.
+
+    Parameters
+    ----------
+    split : tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]
+        (X_train, X_test, y_train, y_test) of one design.
+    design : str
+        "A", "B" or "C", sets how the CV folds are built.
+    task : str, default "poisson"
+        "poisson": flows as target. "logistic": binary target 1(X > 0).
+    positive_only : bool, default False
+        Keep positive training flows only (part 2 of the two-part model).
+    n_folds : int, default 5
+        Number of CV folds.
+    cat_cols : list[str], default ("iso3_o", "iso3_d")
+        List of categorial columns.
+    seed : int, optional
+        Seed for the CV folds.
+
+    Returns
+    -------
+    X_tr : pd.DataFrame
+        Training features, iso3_o / iso3_d as categories.
+    X_te : pd.DataFrame
+        Test features, with the training categories.
+    y_tr : pd.Series
+        Training target.
+    folds : list[tuple[np.ndarray, np.ndarray]]
+        (train, validation) row positions of each fold.
+    """
+    X_tr, X_te, y_tr, _ = split
+
+    # Part 2 of the two-part model: positive flows only. Part 1: binary target
+    keep = (y_tr > 0).values if positive_only else np.full(len(y_tr), True)
+    X_tr, y_tr = X_tr[keep], y_tr[keep]
+    if task == "logistic":
+        y_tr = (y_tr > 0).astype(int)
+
+    # Folds built on the raw codes, before they become categories
+    folds = design_folds(X_tr, design, n_folds, seed)
+
+    # Country codes as categories, with the training categories in both sets
+    cats = {c: pd.CategoricalDtype(sorted(X_tr[c].unique())) for c in cat_cols}
+    return X_tr.astype(cats), X_te.astype(cats), y_tr, folds
+
+def fit_xgb(
+    X: pd.DataFrame,
+    y: pd.Series,
+    feats: list[str],
+    task: str,
+    params: dict,
+    base_margin: np.ndarray | None = None
+    ) -> XGBRegressor | XGBClassifier:
+    """Fit a Poisson or logistic XGBoost model, starting from the mean of y or from a given margin.
+
+    Parameters
+    ----------
+    X : pd.DataFrame
+        Features (all columns; only feats are used).
+    y : pd.Series
+        Target.
+    feats : list[str]
+        Features of the spec.
+    task : str
+        "poisson" (count:poisson) or "logistic" (binary:logistic).
+    params : dict
+        XGBoost parameters (fixed settings, hyperparameters, n_estimators).
+    base_margin : np.ndarray, optional
+        Starting value F_0 of each row (hybrid model); replaces base_score.
+
+    Returns
+    -------
+    model : XGBRegressor | XGBClassifier
+        Fitted model.
+    """
+    # F_0 = ln(mean flow) (Poisson) or ln(n+/n-) (logistic), ignored if base_margin is given
+    model = (XGBRegressor(objective="count:poisson", base_score=y.mean(), **params) if task == "poisson"
+             else XGBClassifier(objective="binary:logistic", base_score=y.mean(), **params))
+    return model.fit(X[feats], y, base_margin=base_margin)
+
+def predict_xgb(
+    model: XGBRegressor | XGBClassifier,
+    X: pd.DataFrame,
+    feats: list[str],
+    base_margin: np.ndarray | None = None,
+    T: int | None = None
+    ) -> np.ndarray:
+    """Predict expected flows (Poisson) or probabilities of trading (logistic) with the first T trees.
+
+    Parameters
+    ----------
+    model : XGBRegressor | XGBClassifier
+        Fitted model.
+    X : pd.DataFrame
+        Features (all columns; only feats are used).
+    feats : list[str]
+        Features of the spec.
+    base_margin : np.ndarray, optional
+        Starting value F_0 of each row, as in the fit.
+    T : int, optional
+        Number of trees used; all trees if None.
+
+    Returns
+    -------
+    pred : np.ndarray
+        Predicted expected flows or probabilities.
+    """
+    kw = dict(base_margin=base_margin, iteration_range=(0, T) if T else None)
+    return (model.predict_proba(X[feats], **kw)[:, 1] if isinstance(model, XGBClassifier)
+            else model.predict(X[feats], **kw))
+
+def cv_boost(
+    X_tr: pd.DataFrame,
+    y_tr: pd.Series,
+    folds: list[tuple[np.ndarray, np.ndarray]],
+    feats: list[str],
+    task: str,
+    params: dict,
+    grid: list[dict],
+    n_trees: list[int],
+    ppml_feats: list[str] | None = None
+    ) -> pd.DataFrame:
+    """Validation score of each (hyperparameters, number of trees) candidate, averaged over folds.
+
+    Parameters
+    ----------
+    X_tr : pd.DataFrame
+        Training features.
+    y_tr : pd.Series
+        Training target.
+    folds : list[tuple[np.ndarray, np.ndarray]]
+        (train, validation) row positions of each fold.
+    feats : list[str]
+        Features of the spec.
+    task : str
+        "poisson" (scored by Poisson deviance) or "logistic" (scored by log loss).
+    params : dict
+        Fixed XGBoost settings.
+    grid : list[dict]
+        Hyperparameter candidates.
+    n_trees : list[int]
+        Numbers of trees compared, all scored from one fit with max(n_trees) trees.
+    ppml_feats : list[str], optional
+        PPML features of the hybrid starting point, re-estimated in each fold.
+
+    Returns
+    -------
+    cv : pd.DataFrame
+        One row per (candidate, T): mean and std of the score, hyperparameter values.
+    """
+    score = mean_poisson_deviance if task == "poisson" else log_loss  # lower is better
+    rows = []
+    t0 = time.time()
+    for k, (tr, va) in enumerate(folds):
+        X_a, X_v, y_a, y_v = X_tr.iloc[tr], X_tr.iloc[va], y_tr.iloc[tr], y_tr.iloc[va]
+        # Hybrid: PPML on the fold's training rows only, so validation pairs stay unseen
+        m_a, m_v = ppml_log_pred(X_a, y_a, [X_a, X_v], ppml_feats) if ppml_feats else (None, None)
+        for c, p in enumerate(grid):
+            model = fit_xgb(X_a, y_a, feats, task, {**params, **p, "n_estimators": max(n_trees)}, m_a)
+            for T in n_trees:
+                rows.append({"cand": c, "n_trees": T, "fold": k,
+                             "score": score(y_v, predict_xgb(model, X_v, feats, m_v, T))})
+        print(f"fold {k + 1}/{len(folds)} done ({time.time() - t0:.0f} s)")
+    return (
+        pd.DataFrame(rows)
+        .groupby(["cand", "n_trees"])["score"].agg(["mean", "std"])
+        .reset_index()
+        .join(pd.DataFrame(grid), on="cand")  # hyperparameter values of each candidate
+    )
+
+
+def fit_pred_boost(
+    splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    specs: dict[str, tuple[str, list[str]]],
+    param_grid: dict[str, list],
+    n_trees: list[int],
+    nu: float = 0.05,
+    task: str = "poisson",
+    positive_only: bool = False,
+    monotone: dict[str, int] | None = None,
+    ppml_specs: dict[str, list[str]] | None = None,
+    n_folds: int = 5,
+    seed: int | None = None,
+    cvs_in: dict[str, pd.DataFrame] | None = None,
+    ) -> tuple[dict[str, pd.DataFrame], dict[str, XGBRegressor | XGBClassifier], dict[str, np.ndarray]]:
+    """Tune XGBoost by design-specific CV, refit on the training set and predict the test set, for each spec.
+
+    Parameters
+    ----------
+    splits : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), as returned by make_splits.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list). B and C specs with the same features share one CV.
+    param_grid : dict[str, list]
+        Tree hyperparameters -> values.
+    n_trees : list[int]
+        Numbers of trees compared.
+    nu : float, default 0.05
+        Learning rate (fixed).
+    task : str, default "poisson"
+        "poisson" or "logistic" (part 1 of the two-part model).
+    positive_only : bool, default False
+        Fit on positive flows only (part 2 of the two-part model).
+    monotone : dict[str, int], optional
+        Feature -> +1 / -1 monotone constraint; features absent from a spec are ignored (Section 3).
+    ppml_specs : dict[str, list[str]], optional
+        Specification name -> PPML features of the starting point (hybrid model, Section 4).
+    n_folds : int, default 5
+        Number of CV folds.
+    seed : int, optional
+        Seed for the folds and XGBoost.
+    cvs_in : dict[str, pd.DataFrame], optional
+        Saved CV tables (spec name -> table). Specs found there skip the CV; the same
+        param_grid and n_trees must be passed, since candidates are referred to by position.
+
+    Returns
+    -------
+    cvs : dict[str, pd.DataFrame]
+        CV table of each spec.
+    models : dict[str, XGBRegressor | XGBClassifier]
+        Model refitted with the best candidate on the whole training set.
+    preds : dict[str, np.ndarray]
+        Test predictions of each spec.
+    """
+    grid = list(ParameterGrid(param_grid))
+    cvs, models, preds, cache = {}, {}, {}, {}
+    for name, (design, feats) in specs.items():
+        X_tr, X_te, y_tr, folds = prep_boost_data(splits[design], design, task=task, positive_only=positive_only,
+                                                  n_folds=n_folds, seed=seed)
+        ppml_feats = ppml_specs[name] if ppml_specs else None
+
+        # Fixed settings: histogram trees, learning rate, monotone constraints on the spec's features
+        params = dict(learning_rate=nu, tree_method="hist", enable_categorical=True, random_state=seed, n_jobs=-1,
+                      monotone_constraints={f: s for f, s in (monotone or {}).items() if f in feats} or None)
+
+        # Tune once for B and C with the same features (same training set)
+        key = ("BC" if design in ("B", "C") else design, tuple(feats))
+        if cvs_in is not None and name in cvs_in:
+            cache[key] = cvs_in[name]
+        elif key not in cache:
+            print(f"CV {name}")
+            cache[key] = cv_boost(X_tr, y_tr, folds, feats, task, params, grid, n_trees, ppml_feats)
+        cvs[name] = cache[key]
+        best = cvs[name].loc[cvs[name]["mean"].idxmin()]
+
+        # Refit the best candidate on the whole training set and predict the test set
+        m_tr, m_te = ppml_log_pred(X_tr, y_tr, [X_tr, X_te], ppml_feats) if ppml_feats else (None, None)
+        models[name] = fit_xgb(X_tr, y_tr, feats, task,
+                               {**params, **grid[int(best["cand"])], "n_estimators": int(best["n_trees"])}, m_tr)
+        preds[name] = predict_xgb(models[name], X_te, feats, m_te)
+    return cvs, models, preds
