@@ -1,5 +1,7 @@
 import pandas as pd
 import numpy as np
+import plotly.express as px
+import plotly.graph_objects as go
 from sklearn.metrics import (mean_poisson_deviance, d2_tweedie_score, mean_squared_error, mean_absolute_error, roc_auc_score, log_loss, brier_score_loss, accuracy_score)
 
 def evaluate(y: pd.Series, y_pred: np.ndarray) -> dict[str, float]:
@@ -138,3 +140,62 @@ def compare_to_baseline(metrics: pd.DataFrame, baseline: str = "PPML") -> pd.Dat
     level_cols = [c for c in LEVEL_METRICS if c in gaps.columns]
     gaps[level_cols] = gaps[level_cols] / base[level_cols]
     return gaps * sign
+
+
+
+
+
+# Default metrics of the comparison figure: relative deviance gap and scale-free metrics
+METRIC_TITLES = {"poisson_dev": "Poisson deviance (relative gap)", "rmse": "RMSE","rmsle": "RMSLE",
+                 "spearman": "Spearman", "auc_trade": "AUC"}
+
+
+def plot_gaps(
+    metrics: pd.DataFrame,
+    baseline: str = "PPML",
+    metric_titles: dict[str, str] | None = None,
+    title: str | None = None
+    ) -> go.Figure:
+    """Bar chart of the gap of each model with a baseline, by design and metric, with the rank of each model.
+
+    Parameters
+    ----------
+    metrics : pd.DataFrame
+        Index (model, design), one column per metric, baseline rows included (as for compare_to_baseline).
+    baseline : str, default "PPML"
+        Value of the "model" level used as the reference.
+    metric_titles : dict[str, str], optional
+        Metric -> facet title, in display order; METRIC_TITLES if None.
+    title : str, optional
+        Figure title; "Gain over <baseline> (positive = better)" if None.
+
+    Returns
+    -------
+    fig : go.Figure
+        One facet per metric, one bar per (design, model); "#k" = rank of the model within (design, metric),
+        baseline excluded. Specs without a baseline row are dropped.
+    """
+    metric_titles = metric_titles or METRIC_TITLES
+
+    # Gaps in long format, ranked within each test set and metric
+    gaps = (
+        compare_to_baseline(metrics, baseline=baseline)[list(metric_titles)]
+        .dropna(how="all")  # specs without a baseline counterpart
+        .reset_index()
+        .melt(id_vars=["model", "design"], var_name="metric", value_name="gap")
+        .assign(rank=lambda d: d.groupby(["design", "metric"])["gap"].rank(ascending=False, method="min")
+                                .map("#{:.0f}".format),
+                metric=lambda d: d["metric"].map(metric_titles))
+    )
+
+    fig = px.bar(gaps, x="design", y="gap", color="model", barmode="group", text="rank",
+                 facet_col="metric", facet_col_wrap=2, facet_row_spacing=0.15, facet_col_spacing=0.08,
+                 category_orders={"metric": list(metric_titles.values())},
+                 title=title or f"Gain over {baseline} (positive = better)",
+                 labels={"design": "", "gap": "", "model": ""})
+    fig.update_traces(textposition="outside", cliponaxis=False)
+    fig.update_yaxes(matches=None, showticklabels=True)  # one scale per metric
+    fig.add_hline(y=0, row="all", col="all")
+    fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1]))  # "metric=AUC" -> "AUC"
+    fig.update_layout(height=750, bargap=0.3, bargroupgap=0.1)
+    return fig
