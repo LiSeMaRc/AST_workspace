@@ -1,6 +1,7 @@
 
 import pandas as pd
 import numpy as np
+import plotly.graph_objects as go
 import time
 
 from sklearn.linear_model import PoissonRegressor, LogisticRegression
@@ -14,6 +15,9 @@ from sklearn.metrics import mean_poisson_deviance, log_loss
 
 from scripts.traintestsplit import design_folds
 from scripts.evaluation import evaluate
+
+import plotly.express as px
+from pathlib import Path
 
 #===========================================================
 # Poisson GLM
@@ -315,10 +319,10 @@ def prep_boost_data(
     task: str = "poisson",
     positive_only: bool = False,
     n_folds: int = 5,
-    cat_cols: list[str] = ("iso3_o", "iso3_d"),
+    cat_cols: tuple[str, ...] = ("iso3_o", "iso3_d"),
     seed: int | None = None
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, list[tuple[np.ndarray, np.ndarray]]]:
-    """Select training rows and target, build the CV folds, and encode country codes as categories.
+    """Select training rows and target, build the CV folds, and encode categorical columns.
 
     Parameters
     ----------
@@ -332,17 +336,17 @@ def prep_boost_data(
         Keep positive training flows only (part 2 of the two-part model).
     n_folds : int, default 5
         Number of CV folds.
-    cat_cols : list[str], default ("iso3_o", "iso3_d")
-        List of categorial columns.
+    cat_cols : tuple[str, ...], default ("iso3_o", "iso3_d")
+        Columns encoded as categories, with the training categories (e.g. add legal_new_o, legal_new_d).
     seed : int, optional
         Seed for the CV folds.
 
     Returns
     -------
     X_tr : pd.DataFrame
-        Training features, iso3_o / iso3_d as categories.
+        Training features, cat_cols as categories.
     X_te : pd.DataFrame
-        Test features, with the training categories.
+        Test features, with the training categories (unseen values become NaN).
     y_tr : pd.Series
         Training target.
     folds : list[tuple[np.ndarray, np.ndarray]]
@@ -356,10 +360,10 @@ def prep_boost_data(
     if task == "logistic":
         y_tr = (y_tr > 0).astype(int)
 
-    # Folds built on the raw codes, before they become categories
+    # Folds built on the raw country codes, before they become categories
     folds = design_folds(X_tr, design, n_folds, seed)
 
-    # Country codes as categories, with the training categories in both sets
+    # Categorical columns with the training categories in both sets
     cats = {c: pd.CategoricalDtype(sorted(X_tr[c].unique())) for c in cat_cols}
     return X_tr.astype(cats), X_te.astype(cats), y_tr, folds
 
@@ -490,82 +494,165 @@ def cv_boost(
 
 
 def fit_pred_boost(
-    splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    split: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
     specs: dict[str, tuple[str, list[str]]],
-    param_grid: dict[str, list],
-    n_trees: list[int],
-    nu: float = 0.05,
+    grids: dict[str, tuple[dict[str, list], list[int]]],
+    nu: float = 0.1,
     task: str = "poisson",
     positive_only: bool = False,
     monotone: dict[str, int] | None = None,
     ppml_specs: dict[str, list[str]] | None = None,
+    cat_cols: tuple[str, ...] = ("iso3_o", "iso3_d"),
     n_folds: int = 5,
     seed: int | None = None,
-    cvs_in: dict[str, pd.DataFrame] | None = None,
+    cv_path: Path | None = None,
+    run_cv: bool = True
     ) -> tuple[dict[str, pd.DataFrame], dict[str, XGBRegressor | XGBClassifier], dict[str, np.ndarray]]:
-    """Tune XGBoost by design-specific CV, refit on the training set and predict the test set, for each spec.
+    """Tune XGBoost by design-specific CV (or reload the CV), refit on the training set and predict the test set.
 
     Parameters
     ----------
-    splits : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+    split : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
         Design -> (X_train, X_test, y_train, y_test), as returned by make_splits.
     specs : dict[str, tuple[str, list[str]]]
-        Specification name -> (design, feature list). B and C specs with the same features share one CV.
-    param_grid : dict[str, list]
-        Tree hyperparameters -> values.
-    n_trees : list[int]
-        Numbers of trees compared.
-    nu : float, default 0.05
+        Specification name -> (design, feature list).
+    grids : dict[str, tuple[dict[str, list], list[int]]]
+        Design -> (tree hyperparameters -> values, numbers of trees compared). B and C must
+        have the same grid: B and C specs with the same features and PPML start share one CV.
+    nu : float, default 0.1
         Learning rate (fixed).
     task : str, default "poisson"
         "poisson" or "logistic" (part 1 of the two-part model).
     positive_only : bool, default False
         Fit on positive flows only (part 2 of the two-part model).
     monotone : dict[str, int], optional
-        Feature -> +1 / -1 monotone constraint; features absent from a spec are ignored (Section 3).
+        Feature -> +1 / -1 monotone constraint; features absent from a spec are ignored.
     ppml_specs : dict[str, list[str]], optional
-        Specification name -> PPML features of the starting point (hybrid model, Section 4).
+        Specification name -> PPML features of the starting point (hybrid model).
+    cat_cols : tuple[str, ...], default ("iso3_o", "iso3_d")
+        Columns encoded as categories.
     n_folds : int, default 5
         Number of CV folds.
     seed : int, optional
         Seed for the folds and XGBoost.
-    cvs_in : dict[str, pd.DataFrame], optional
-        Saved CV tables (spec name -> table). Specs found there skip the CV; the same
-        param_grid and n_trees must be passed, since candidates are referred to by position.
+    cv_path : Path, optional
+        CSV file of the CV tables: written after a CV run, read if run_cv is False.
+    run_cv : bool, default True
+        Run the CV, or reload it from cv_path and only refit the selected models.
 
     Returns
     -------
     cvs : dict[str, pd.DataFrame]
-        CV table of each spec.
+        CV table of each spec: one row per (candidate, T), mean and std of the score, hyperparameters.
     models : dict[str, XGBRegressor | XGBClassifier]
         Model refitted with the best candidate on the whole training set.
     preds : dict[str, np.ndarray]
         Test predictions of each spec.
     """
-    grid = list(ParameterGrid(param_grid))
+    saved = None if run_cv else {n: g.drop(columns="spec").reset_index(drop=True)
+                                 for n, g in pd.read_csv(cv_path).groupby("spec")}
     cvs, models, preds, cache = {}, {}, {}, {}
     for name, (design, feats) in specs.items():
-        X_tr, X_te, y_tr, folds = prep_boost_data(splits[design], design, task=task, positive_only=positive_only,
-                                                  n_folds=n_folds, seed=seed)
+        param_grid, n_trees = grids[design]
+        X_tr, X_te, y_tr, folds = prep_boost_data(split[design], design, task=task, positive_only=positive_only,
+                                                  n_folds=n_folds, cat_cols=cat_cols, seed=seed)
         ppml_feats = ppml_specs[name] if ppml_specs else None
 
         # Fixed settings: histogram trees, learning rate, monotone constraints on the spec's features
         params = dict(learning_rate=nu, tree_method="hist", enable_categorical=True, random_state=seed, n_jobs=-1,
                       monotone_constraints={f: s for f, s in (monotone or {}).items() if f in feats} or None)
 
-        # Tune once for B and C with the same features (same training set)
-        key = ("BC" if design in ("B", "C") else design, tuple(feats))
-        if cvs_in is not None and name in cvs_in:
-            cache[key] = cvs_in[name]
-        elif key not in cache:
-            print(f"CV {name}")
-            cache[key] = cv_boost(X_tr, y_tr, folds, feats, task, params, grid, n_trees, ppml_feats)
-        cvs[name] = cache[key]
-        best = cvs[name].loc[cvs[name]["mean"].idxmin()]
+        # Run the CV once per (training set, features, PPML start), or reload it
+        key = ("BC" if design in ("B", "C") else design, tuple(feats), tuple(ppml_feats or ()))
+        if saved is not None:
+            cvs[name] = saved[name]
+        else:
+            if key not in cache:
+                print(f"CV {name}")
+                cache[key] = cv_boost(X_tr, y_tr, folds, feats, task, params, list(ParameterGrid(param_grid)),
+                                      n_trees, ppml_feats)
+            cvs[name] = cache[key]
 
-        # Refit the best candidate on the whole training set and predict the test set
+        # Best candidate, read from its hyperparameter values (integers back to int, e.g. max_depth)
+        best = cvs[name].loc[cvs[name]["mean"].idxmin()]
+        hp = {k: int(best[k]) if float(best[k]).is_integer() else float(best[k]) for k in param_grid}
+
+        # Refit on the whole training set and predict the test set
         m_tr, m_te = ppml_log_pred(X_tr, y_tr, [X_tr, X_te], ppml_feats) if ppml_feats else (None, None)
-        models[name] = fit_xgb(X_tr, y_tr, feats, task,
-                               {**params, **grid[int(best["cand"])], "n_estimators": int(best["n_trees"])}, m_tr)
+        models[name] = fit_xgb(X_tr, y_tr, feats, task, {**params, **hp, "n_estimators": int(best["n_trees"])}, m_tr)
         preds[name] = predict_xgb(models[name], X_te, feats, m_te)
+
+    # Save the CV tables after a fresh run (one row per spec, candidate and T)
+    if run_cv and cv_path is not None:
+        pd.concat(cvs, names=["spec", "row"]).reset_index(level="spec").to_csv(cv_path, index=False)
     return cvs, models, preds
+
+
+# Lower bounds of the parameter space: a selected value there is not a reason to extend the grid
+NATURAL_BOUNDS = {"max_depth": 1, "min_child_weight": 0, "reg_lambda": 0}
+
+def cv_best(
+    cvs: dict[str, pd.DataFrame],
+    specs: dict[str, tuple[str, list[str]]],
+    grids: dict[str, tuple[dict[str, list], list[int]]]
+    ) -> pd.DataFrame:
+    """Selected candidate of each spec, with the hyperparameters selected on an edge of their grid.
+
+    Parameters
+    ----------
+    cvs : dict[str, pd.DataFrame]
+        CV table of each spec, as returned by fit_pred_boost.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list).
+    grids : dict[str, tuple[dict[str, list], list[int]]]
+        Design -> (hyperparameter grid, numbers of trees), as passed to fit_pred_boost.
+
+    Returns
+    -------
+    best : pd.DataFrame
+        One row per spec: T, mean and std of the CV score, hyperparameters, and "edges", the
+        tuned parameters selected on the min or max of their grid (natural bounds excluded).
+    """
+    rows = {}
+    for name, cv in cvs.items():
+        best = cv.loc[cv["mean"].idxmin()]
+        grid, n_trees = grids[specs[name][0]]
+        space = {**grid, "n_trees": n_trees}
+        edges = [p for p, v in space.items()
+                 if len(v) > 1 and best[p] in (min(v), max(v)) and best[p] != NATURAL_BOUNDS.get(p)]
+        rows[name] = {**best.drop("cand").to_dict(), "edges": ", ".join(edges)}
+    return pd.DataFrame(rows).T
+
+
+def plot_cv_profile(cvs: dict[str, pd.DataFrame], labels: dict[str, str], cap: float = 0.1) -> go.Figure:
+    """Heatmap of CV profiles: for each spec and each value of each hyperparameter, the best CV score
+    (minimised over the other hyperparameters), as a gap to the spec's minimum.
+
+    Parameters
+    ----------
+    cvs : dict[str, pd.DataFrame]
+        CV table of each spec (leave out C, which shares the CV of B).
+    labels : dict[str, str]
+        Hyperparameter (a grid column or "n_trees") -> short label, in the order of the columns.
+    cap : float, default 0.1
+        Gap given the darkest colour (larger gaps are saturated, their value is still printed).
+
+    Returns
+    -------
+    fig : go.Figure
+        Rows: specs. Columns: "label = value". Cells: CV score / spec minimum - 1 (0% = selected value).
+    """
+    cv = pd.concat(cvs, names=["spec", "row"]).reset_index()
+    prof = (
+        pd.concat([cv.groupby(["spec", p], as_index=False)["mean"].min()  # profile along p
+                   .rename(columns={p: "value"})
+                   .assign(k=i, col=lambda d, p=p: labels[p] + " = " + d["value"].map("{:g}".format))
+                   for i, p in enumerate(labels)])
+        .sort_values(["k", "value"])  # columns by hyperparameter, then by value
+        .assign(gap=lambda d: d["mean"] / d.groupby("spec")["mean"].transform("min") - 1)
+    )
+    fig = px.imshow(prof.pivot(index="spec", columns="col", values="gap").loc[list(cvs), prof["col"].unique()],
+                    text_auto=".1%", zmin=0, zmax=cap, aspect="auto",
+                    labels={"x": "", "y": "", "color": "Above minimum"})
+    fig.update_coloraxes(colorbar_tickformat=".0%")
+    return fig

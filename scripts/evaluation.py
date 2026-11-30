@@ -60,6 +60,32 @@ def evaluate_participation(y, p):
 #===========================================================
 # Comparison with a baseline model
 #===========================================================
+def evaluate_specs(
+    split: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    specs: dict[str, tuple[str, list[str]]],
+    preds: dict[str, dict[str, np.ndarray]]
+    ) -> pd.DataFrame:
+    """Out-of-sample metrics of several models, each predicted on the test set of every spec.
+
+    Parameters
+    ----------
+    split : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), for one seed.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list).
+    preds : dict[str, dict[str, np.ndarray]]
+        Model name -> spec name -> predicted flows on the test set of that spec.
+
+    Returns
+    -------
+    metrics : pd.DataFrame
+        Index (model, design), one column per metric of `evaluate`; ready for compare_to_baseline.
+    """
+    return pd.concat(
+        {m: pd.DataFrame({n: evaluate(split[d][3], p[n]) for n, (d, _) in specs.items()}).T
+         for m, p in preds.items()},
+        names=["model", "design"]
+    )
 
 # Direction of each metric returned by `evaluate`
 HIGHER_IS_BETTER = ["D2", "spearman", "auc_trade"]
