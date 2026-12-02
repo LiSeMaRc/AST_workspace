@@ -620,7 +620,9 @@ def cv_best(
         space = {**grid, "n_trees": n_trees}
         edges = [p for p, v in space.items()
                  if len(v) > 1 and best[p] in (min(v), max(v)) and best[p] != NATURAL_BOUNDS.get(p)]
-        rows[name] = {**best.drop("cand").to_dict(), "edges": ", ".join(edges)}
+        rows[name] = {**best.drop("cand").to_dict(),
+                "se": best["std"] / np.sqrt(5) / best["mean"],  # SE of the CV mean, relative to the mean
+                "edges": ", ".join(edges)}
     return pd.DataFrame(rows).T
 
 
@@ -655,4 +657,8 @@ def plot_cv_profile(cvs: dict[str, pd.DataFrame], labels: dict[str, str], cap: f
                     text_auto=".1%", zmin=0, zmax=cap, aspect="auto",
                     labels={"x": "", "y": "", "color": "Above minimum"})
     fig.update_coloraxes(colorbar_tickformat=".0%")
+    # Room for long labels: margins fitted to the labels, tilted column labels, wider figure
+    fig.update_layout(width=1200, height=450)
+    fig.update_xaxes(tickangle=-45, automargin=True)
+    fig.update_yaxes(automargin=True)
     return fig
