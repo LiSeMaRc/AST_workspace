@@ -3,14 +3,16 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 import time
+from typing import Any
+
 
 from sklearn.linear_model import PoissonRegressor, LogisticRegression
 from sklearn.model_selection import GridSearchCV, ParameterGrid
 from xgboost import XGBRegressor, XGBClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.base import clone
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.base import clone, BaseEstimator, is_classifier
+from sklearn.ensemble import RandomForestRegressor,RandomForestClassifier
 from sklearn.metrics import mean_poisson_deviance, log_loss
 
 from scripts.traintestsplit import design_folds
@@ -219,7 +221,7 @@ def compute_rob_check(
 # Random Forest
 #===========================================================
 
-class PoissonRandomForest(RandomForestRegressor):
+class PoissonRandomForest(RandomForestRegressor): # Probably not necessary but doesn't hurt because Scikit Learn has already something similar implemented when you use criterion = Poisson
     def predict(self, X, *args, **kwargs):
         return np.clip(super().predict(X, *args, **kwargs), 1e-6, None)
 
@@ -282,8 +284,86 @@ def fit_pred_rf(splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, p
         # Predict with best_estimator_ 
         preds[name] = searches[name].predict(X_te[feats])
     return searches, preds
-            
 
+
+ForestModel = type[PoissonRandomForest]|type[RandomForestClassifier]
+def fit_pred_rf_fixed(
+    splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    specs: dict[str, tuple[str, list[str]]],
+    params: dict[str, Any],
+    n_estimators: int = 200,
+    positive_only: bool = False,
+    estimator: ForestModel = PoissonRandomForest,
+    seed: int | None = None,
+    ) -> tuple[dict[str, ForestModel], dict[str, np.ndarray]]:
+    """Fit a random forest with fixed hyperparameters (no CV) on each training set and predict the test sets.
+
+    Used to refit a forest with hyperparameters already selected by fit_pred_rf (e.g. with new
+    features), and to fit the two parts of the two-part model: a regressor on positive flows
+    (positive_only=True) and a classifier of the probability of trading (estimator=RandomForestClassifier).
+
+    Parameters
+    ----------
+    splits : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), as returned by make_splits.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list). Designs B and C share the same training set,
+        so a B and a C spec with the same features share one fitted forest (in either order).
+    params : dict[str, Any]
+        Hyperparameters passed to the estimator, including the criterion, e.g.
+        {"criterion": "poisson", "max_features": 1.0, "min_samples_leaf": 1} for the regressor,
+        {"criterion": "log_loss", "max_features": 1.0, "min_samples_leaf": 20} for the classifier.
+    n_estimators : int, default 200
+        Number of trees in each forest.
+    positive_only : bool, default False
+        Fit on positive training flows only (part 2 of the two-part model). Predictions are still
+        made for all test pairs, since they are needed to combine the two parts.
+    estimator : estimator : ForestModel, default PoissonRandomForest, default PoissonRandomForest
+        Forest class to fit. With a classifier (e.g. RandomForestClassifier), the target becomes
+        1(flow > 0) and the predictions are the probabilities of a positive flow.
+    seed : int, optional
+        Random state of the forests.
+
+    Returns
+    -------
+    models : dict[str, type[PoissonRandomForest]|type[RandomForestClassifier]]
+        Fitted forest of each spec (B and C specs with the same features share the same object).
+    preds : dict[str, np.ndarray]
+        Test predictions of each spec: expected flows for a regressor (strictly positive with
+        PoissonRandomForest), P(flow > 0) for a classifier.
+
+    Notes
+    -----
+    The forests use all cores (n_jobs=-1). The country codes (iso3_o, iso3_d) may be in X_train
+    and X_test, but the forests only see the listed features.
+    """
+    preds = {}
+    forests = {} 
+    is_classi = issubclass(estimator, RandomForestClassifier)
+    for name, (design, features) in specs.items():
+        tuple_feats = tuple(features)
+        if design == "C" and forests.get(("B",tuple_feats)):
+            forests[(design, tuple_feats)] = forests[("B",tuple_feats)]
+        elif design == "B" and forests.get(("C",tuple_feats)):
+            forests[(design, tuple_feats)] = forests[("C",tuple_feats)]
+
+        else:
+            X_tr, _ , y_tr, _ = splits[design]
+            keep = (y_tr > 0) if positive_only else np.full(len(y_tr), True)
+            target = (y_tr > 0) if is_classi else y_tr
+            forests[(design, tuple_feats)] = estimator(
+                **params,
+                n_estimators=n_estimators,
+                oob_score=True, n_jobs=-1, random_state=seed,
+            ).fit(X_tr.loc[keep, features], target[keep])
+        if is_classi:
+            preds[(design, tuple_feats)] = forests[(design, tuple_feats)].predict_proba(splits[design][1][features])[:,1]
+        else :
+            preds[(design, tuple_feats)] = forests[(design, tuple_feats)].predict(splits[design][1][features])
+    return (
+        {name : forests[(design, tuple(features))] for name, (design, features) in specs.items()}, 
+        {name : preds[(design, tuple(features))] for name, (design, features) in specs.items()}
+    )
 
 
 #===========================================================
