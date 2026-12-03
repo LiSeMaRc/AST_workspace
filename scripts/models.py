@@ -16,7 +16,7 @@ from sklearn.ensemble import RandomForestRegressor,RandomForestClassifier
 from sklearn.metrics import mean_poisson_deviance, log_loss
 
 from scripts.traintestsplit import design_folds
-from scripts.evaluation import evaluate
+from scripts.evaluation import evaluate, evaluate_specs
 
 import plotly.express as px
 from pathlib import Path
@@ -742,3 +742,161 @@ def plot_cv_profile(cvs: dict[str, pd.DataFrame], labels: dict[str, str], cap: f
     fig.update_xaxes(tickangle=-45, automargin=True)
     fig.update_yaxes(automargin=True)
     return fig
+
+
+def plot_importance_boost(model: XGBRegressor | XGBClassifier, title: str, n: int = 15) -> go.Figure:
+    """Bar chart of the share of total gain of the n most important features of a fitted XGBoost model.
+
+    Parameters
+    ----------
+    model : XGBRegressor | XGBClassifier
+        Fitted model.
+    title : str
+        Figure title.
+    n : int, default 15
+        Number of features shown.
+
+    Returns
+    -------
+    fig : go.Figure
+        Horizontal bars: share of the total loss reduction from splits on each feature.
+    """
+    importance = (
+        pd.Series(model.get_booster().get_score(importance_type="total_gain"))
+        .pipe(lambda s: s / s.sum())
+        .nlargest(n)
+        .sort_values()
+        .rename_axis("feature")
+        .reset_index(name="share")
+    )
+    
+    fig = px.bar(importance, x="share", y="feature", orientation="h", text_auto=".1%", title=title,
+                 labels={"share": "Share of total gain", "feature": ""})
+    fig.update_yaxes(automargin=True)  # left margin fitted to the longest feature name
+    return fig
+
+def selected_hps(cvs: dict[str, pd.DataFrame], specs: dict[str, tuple[str, list[str]]],
+                 grids: dict[str, tuple[dict[str, list], list[int]]]) -> dict[str, dict]:
+    """Hyperparameters selected by CV for each spec, in the format of XGBoost.
+
+    Parameters
+    ----------
+    cvs : dict[str, pd.DataFrame]
+        CV table of each spec, as returned by fit_pred_boost.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list).
+    grids : dict[str, tuple[dict[str, list], list[int]]]
+        Design -> (hyperparameter grid, numbers of trees), as passed to fit_pred_boost.
+
+    Returns
+    -------
+    hps : dict[str, dict]
+        Specification name -> {n_estimators, max_depth, min_child_weight, reg_lambda}.
+    """
+    best = cv_best(cvs, specs, grids)
+    return {n: {"n_estimators": int(r["n_trees"]), "max_depth": int(r["max_depth"]),
+                "min_child_weight": float(r["min_child_weight"]), "reg_lambda": float(r["reg_lambda"])}
+            for n, r in best.iterrows()}
+
+
+def fit_pred_boost_fixed(
+    split: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    specs: dict[str, tuple[str, list[str]]],
+    hps: dict[str, dict],
+    nu: float = 0.1,
+    task: str = "poisson",
+    positive_only: bool = False,
+    monotone: dict[str, int] | None = None,
+    ppml_specs: dict[str, list[str]] | None = None,
+    seed: int | None = None
+    ) -> dict[str, np.ndarray]:
+    """Fit XGBoost with given hyperparameters (no CV) on each spec and predict its test set.
+
+    Parameters
+    ----------
+    split : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), for one seed.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list).
+    hps : dict[str, dict]
+        Specification name -> hyperparameters, as returned by selected_hps.
+    nu : float, default 0.1
+        Learning rate.
+    task : str, default "poisson"
+        "poisson" or "logistic" (part 1 of the two-part model).
+    positive_only : bool, default False
+        Fit on positive flows only (part 2 of the two-part model).
+    monotone : dict[str, int], optional
+        Feature -> +1 / -1 monotone constraint; features absent from a spec are ignored.
+    ppml_specs : dict[str, list[str]], optional
+        Specification name -> PPML features of the starting point (hybrid model).
+    seed : int, optional
+        Seed for XGBoost.
+
+    Returns
+    -------
+    preds : dict[str, np.ndarray]
+        Test predictions of each spec.
+    """
+    preds, cache = {}, {}
+    for name, (design, feats) in specs.items():
+        X_tr, X_te, y_tr, _ = prep_boost_data(split[design], design, task=task,
+                                              positive_only=positive_only, seed=seed)
+        ppml_feats = ppml_specs[name] if ppml_specs else None
+        m_tr, m_te = ppml_log_pred(X_tr, y_tr, [X_tr, X_te], ppml_feats) if ppml_feats else (None, None)
+
+        # B and C share their training set: fit once, predict both test sets
+        key = ("BC" if design in ("B", "C") else design, tuple(feats))
+        if key not in cache:
+            params = dict(learning_rate=nu, tree_method="hist", enable_categorical=True, random_state=seed,
+                          n_jobs=-1, **hps[name],
+                          monotone_constraints={f: s for f, s in (monotone or {}).items() if f in feats} or None)
+            cache[key] = fit_xgb(X_tr, y_tr, feats, task, params, m_tr)
+        preds[name] = predict_xgb(cache[key], X_te, feats, m_te)
+    return preds
+
+
+def compute_rob_check_boost(
+    split: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    specs: dict[str, tuple[str, list[str]]],
+    ppml_specs: dict[str, list[str]],
+    hps: dict[str, dict[str, dict]],
+    monotone: dict[str, int],
+    nu: float,
+    seed: int
+    ) -> pd.DataFrame:
+    """Fit PPML and the four boosting variants with fixed hyperparameters on one split and evaluate them.
+
+    Parameters
+    ----------
+    split : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), for one seed.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list) of the boosting models.
+    ppml_specs : dict[str, list[str]]
+        Specification name -> PPML features (PPML baseline and hybrid starting point).
+    hps : dict[str, dict[str, dict]]
+        Variant ("gb", "mono", "hyb", "p1", "p2") -> hyperparameters of each spec.
+    monotone : dict[str, int]
+        Monotone constraints of the constrained variant.
+    nu : float
+        Learning rate.
+    seed : int
+        Seed for XGBoost.
+
+    Returns
+    -------
+    metrics : pd.DataFrame
+        One row per (model, design), one column per metric.
+    """
+    kw = dict(nu=nu, seed=seed)
+    p1 = fit_pred_boost_fixed(split, specs, hps["p1"], task="logistic", **kw)
+    p2 = fit_pred_boost_fixed(split, specs, hps["p2"], positive_only=True, **kw)
+    preds = {
+        "PPML": fit_pred_ppml(split, {n: (d, ppml_specs[n]) for n, (d, _) in specs.items()})[1],
+        "Boosting": fit_pred_boost_fixed(split, specs, hps["gb"], **kw),
+        "Boosting (monotone)": fit_pred_boost_fixed(split, specs, hps["mono"], monotone=monotone, **kw),
+        "Boosting (hybrid)": fit_pred_boost_fixed(split, specs, hps["hyb"], ppml_specs=ppml_specs, **kw),
+        "Boosting (two-part)": {n: p1[n] * p2[n] for n in specs},
+    }
+    return evaluate_specs(split, specs, preds)
