@@ -226,66 +226,6 @@ class PoissonRandomForest(RandomForestRegressor): # Probably not necessary but d
         return np.clip(super().predict(X, *args, **kwargs), 1e-6, None)
 
 
-def fit_pred_rf(splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
-                   specs: dict[str, tuple[str, list[str]]], param_grid: dict[str,list], n_estimators: int = 300,
-                   n_folds: int = 5, seed: int | None = None
-                   ) -> tuple[dict[str, GridSearchCV], dict[str, np.ndarray]]:
-    """Tune a Poisson random forest by design-specific CV, refit on the training set and predict the test set.
-
-    Parameters
-    ----------
-    splits : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
-        Design -> (X_train, X_test, y_train, y_test), as returned by make_splits.
-    specs : dict[str, tuple[str, list[str]]]
-        Specification name -> (design, feature list). Designs B and C share the same
-        training set, so a B and a C spec with the same features share one fitted search
-        (in either order).
-    param_grid : dict[str, list]
-        Hyperparameters to tune -> values to try, e.g.
-        {"max_features": [0.33, 0.5, 1.0], "min_samples_leaf": [1, 5, 20, 50]}.
-    n_estimators : int, default 300
-        Number of trees in each forest (fixed, not tuned).
-    n_folds : int, default 5
-        Number of CV folds.
-    seed : int, optional
-        Seed for the CV folds and the forests.
-
-    Returns
-    -------
-    searches : dict[str, GridSearchCV]
-        Fitted grid search of each spec (best hyperparameters in best_params_, CV scores
-        in cv_results_, forest refitted on the whole training set in best_estimator_).
-    preds : dict[str, np.ndarray]
-        Test predictions of each spec (strictly positive: clipped at 1e-6 by PoissonRandomForest).
-
-    Notes
-    -----
-    The country codes (iso3_o, iso3_d) must be in X_train, because design_folds uses them
-    to build the folds, but the forests are fitted on the listed features only.
-    """
-    default_forest = PoissonRandomForest(n_estimators=n_estimators, criterion="poisson",random_state=seed)
-    searches, preds = {}, {}
-    cache = {}
-    for name, (design, feats) in specs.items():
-        X_tr, X_te, y_tr, _ = splits[design]
-        feats_tup = tuple(feats)
-        if design == "C" and cache.get(("B",feats_tup)):
-            searches[name] = cache[("B",feats_tup)]
-        elif design == "B" and cache.get(("C",feats_tup)):
-            searches[name] = cache[("C",feats_tup)]
-
-        else:
-            searches[name] = GridSearchCV(
-                default_forest, param_grid, cv=design_folds(X_tr, design, n_folds, seed),
-                scoring="neg_mean_poisson_deviance",  # sklearn maximises: negated deviance
-                n_jobs=-1
-            ).fit(X_tr[feats], y_tr)
-            cache[(design, feats_tup)] = searches[name]
-        # Predict with best_estimator_ 
-        preds[name] = searches[name].predict(X_te[feats])
-    return searches, preds
-
-
 ForestModel = type[PoissonRandomForest]|type[RandomForestClassifier]
 def fit_pred_rf_fixed(
     splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
@@ -363,6 +303,94 @@ def fit_pred_rf_fixed(
     return (
         {name : forests[(design, tuple(features))] for name, (design, features) in specs.items()}, 
         {name : preds[(design, tuple(features))] for name, (design, features) in specs.items()}
+    )
+
+
+def fit_pred_rf(
+    splits: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    specs: dict[str, tuple[str, list[str]]],
+    param_grid: dict[str, list],
+    n_estimators: int = 300,
+    n_folds: int = 5,
+    seed: int | None = None,
+    estimator: ForestModel = PoissonRandomForest,
+    fixed_params: dict[str, Any] | None = None,
+    scoring: str = "neg_mean_poisson_deviance",
+    ) -> tuple[dict[str, GridSearchCV], dict[str, np.ndarray]]:
+    """Tune a random forest by design-specific CV, refit on the training set and predict the test set.
+
+    By default, a Poisson random forest scored by the Poisson deviance. With a classifier
+    (estimator=RandomForestClassifier), the target becomes 1(flow > 0), the CV scores the predicted
+    probabilities (e.g. scoring="neg_log_loss") and the predictions are probabilities of a positive flow.
+
+    Parameters
+    ----------
+    splits : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), as returned by make_splits.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list). Designs B and C share the same
+        training set, so a B and a C spec with the same features share one fitted search
+        (in either order).
+    param_grid : dict[str, list]
+        Hyperparameters to tune -> values to try, e.g.
+        {"max_features": [0.33, 0.5, 1.0], "min_samples_leaf": [1, 5, 20, 50]}.
+    n_estimators : int, default 300
+        Number of trees in each forest (fixed, not tuned).
+    n_folds : int, default 5
+        Number of CV folds.
+    seed : int, optional
+        Seed for the CV folds and the forests.
+    estimator : ForestModel, default PoissonRandomForest
+        Forest class to tune: PoissonRandomForest for flows, RandomForestClassifier for P(flow > 0).
+    fixed_params : dict[str, Any], optional
+        Hyperparameters fixed for every combination of the grid, including the criterion;
+        {"criterion": "poisson"} if None. E.g. {"criterion": "log_loss"} for the classifier.
+    scoring : str, default "neg_mean_poisson_deviance"
+        CV score maximised by the grid search (scikit-learn scores are negated losses),
+        e.g. "neg_log_loss" for the classifier.
+
+    Returns
+    -------
+    searches : dict[str, GridSearchCV]
+        Fitted grid search of each spec (best hyperparameters in best_params_, CV scores
+        in cv_results_, forest refitted on the whole training set in best_estimator_).
+    preds : dict[str, np.ndarray]
+        Test predictions of each spec: expected flows for a regressor (strictly positive with
+        PoissonRandomForest), P(flow > 0) for a classifier.
+
+    Notes
+    -----
+    The country codes (iso3_o, iso3_d) must be in X_train, because design_folds uses them
+    to build the folds, but the forests are fitted on the listed features only.
+    Parallelism is on the grid search (n_jobs=-1), not inside the forests.
+    """
+    fixed_params = fixed_params or {"criterion": "poisson"}
+    default_forest = estimator(**fixed_params, n_estimators=n_estimators, random_state=seed)
+    is_classi = issubclass(estimator, RandomForestClassifier)
+    searches, preds = {}, {}
+    for name, (design, features) in specs.items():
+        tuple_feats = tuple(features)
+        if design == "C" and searches.get(("B", tuple_feats)):
+            searches[(design, tuple_feats)] = searches[("B", tuple_feats)]
+        elif design == "B" and searches.get(("C", tuple_feats)):
+            searches[(design, tuple_feats)] = searches[("C", tuple_feats)]
+
+        else:
+            X_tr, _, y_tr, _ = splits[design]
+            target = (y_tr > 0) if is_classi else y_tr
+            searches[(design, tuple_feats)] = GridSearchCV(
+                default_forest, param_grid, cv=design_folds(X_tr, design, n_folds, seed),
+                scoring=scoring,  # sklearn maximises: negated loss
+                n_jobs=-1
+            ).fit(X_tr[features], target)
+        # Predict with best_estimator_ (refitted on the whole training set), on this design's own test set
+        if is_classi:
+            preds[(design, tuple_feats)] = searches[(design, tuple_feats)].predict_proba(splits[design][1][features])[:, 1]
+        else:
+            preds[(design, tuple_feats)] = searches[(design, tuple_feats)].predict(splits[design][1][features])
+    return (
+        {name: searches[(design, tuple(features))] for name, (design, features) in specs.items()},
+        {name: preds[(design, tuple(features))] for name, (design, features) in specs.items()}
     )
 
 
