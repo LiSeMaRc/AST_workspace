@@ -14,6 +14,10 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.base import clone, BaseEstimator, is_classifier
 from sklearn.ensemble import RandomForestRegressor,RandomForestClassifier
 from sklearn.metrics import mean_poisson_deviance, log_loss
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from sklearn.preprocessing import StandardScaler
 
 from scripts.traintestsplit import design_folds
 from scripts.evaluation import evaluate, evaluate_specs
@@ -697,12 +701,13 @@ def fit_pred_boost(
 
 
 # Lower bounds of the parameter space: a selected value there is not a reason to extend the grid
-NATURAL_BOUNDS = {"max_depth": 1, "min_child_weight": 0, "reg_lambda": 0}
+NATURAL_BOUNDS = {"max_depth": 1, "min_child_weight": 0, "reg_lambda": 0, "weight_decay": 0, "depth": 1}
 
 def cv_best(
     cvs: dict[str, pd.DataFrame],
     specs: dict[str, tuple[str, list[str]]],
-    grids: dict[str, tuple[dict[str, list], list[int]]]
+    grids: dict[str, tuple[dict[str, list], list[int]]],
+    iter_col: str = "n_trees"
     ) -> pd.DataFrame:
     """Selected candidate of each spec, with the hyperparameters selected on an edge of their grid.
 
@@ -714,6 +719,8 @@ def cv_best(
         Specification name -> (design, feature list).
     grids : dict[str, tuple[dict[str, list], list[int]]]
         Design -> (hyperparameter grid, numbers of trees), as passed to fit_pred_boost.
+    iter_col : str, default "n_trees". 
+        Column of the iteration count ("epochs" for networks).
 
     Returns
     -------
@@ -725,7 +732,7 @@ def cv_best(
     for name, cv in cvs.items():
         best = cv.loc[cv["mean"].idxmin()]
         grid, n_trees = grids[specs[name][0]]
-        space = {**grid, "n_trees": n_trees}
+        space = {**grid, iter_col: n_trees}
         edges = [p for p, v in space.items()
                  if len(v) > 1 and best[p] in (min(v), max(v)) and best[p] != NATURAL_BOUNDS.get(p)]
         rows[name] = {**best.drop("cand").to_dict(),
@@ -928,3 +935,371 @@ def compute_rob_check_boost(
         "Boosting (two-part)": {n: p1[n] * p2[n] for n in specs},
     }
     return evaluate_specs(split, specs, preds)
+
+
+#===========================================================
+# NEURAL NETWORKS
+#==========================================================
+
+
+def build_network(p: int, depth: int, width: int) -> nn.Sequential:
+    """Build a feedforward ReLU network returning one index per row (log of the rescaled expected flow).
+
+    Parameters
+    ----------
+    p : int
+        Number of input features (size of the input layer).
+    depth : int
+        Number of hidden layers (0: no hidden layer, i.e. PPML).
+    width : int
+        Number of neurons in each hidden layer (ignored if depth = 0).
+
+    Returns
+    -------
+    net : nn.Sequential
+        Linear + ReLU blocks, then one output neuron without activation.
+        The output layer starts at zero, so the initial index is 0 for every row.
+    """
+    # Architecture (m_0, m_1, ..., m_L): input size, then `depth` hidden layers of equal width
+    sizes = [p] + [width] * depth
+
+    # Hidden layers: Linear computes the pre-activation W z + b, ReLU the activation
+    layers = []
+    for m_in, m_out in zip(sizes[:-1], sizes[1:]):  # consecutive pairs (m_{l-1}, m_l)
+        layers += [nn.Linear(m_in, m_out), nn.ReLU()]
+
+    # Output neuron without activation: the index a; exp is applied in the loss and in predict_network
+    layers.append(nn.Linear(sizes[-1], 1))
+    net = nn.Sequential(*layers)
+
+    # He initialisation of the hidden weights
+    for layer in net[:-1:2]:  # hidden Linear layers (even positions, output layer excluded)
+        nn.init.kaiming_normal_(layer.weight, nonlinearity="relu")
+        nn.init.zeros_(layer.bias)  # centred pre-activations; random weights already break the symmetry
+
+    # Output layer at zero: initial index 0 = ln(mean flow / s), i.e. the mean flow (or PPML in the hybrid network)
+    nn.init.zeros_(net[-1].weight)
+    nn.init.zeros_(net[-1].bias)
+    return net
+
+
+
+def predict_network(fit: dict, X: pd.DataFrame, offset: np.ndarray | None = None) -> np.ndarray:
+    """Predict expected flows E[X | x] with a fitted network.
+
+    Parameters
+    ----------
+    fit : dict
+        Output of train_network: {"net": nn.Sequential, "scaler": StandardScaler, "s": float}.
+    X : pd.DataFrame
+        Features, unstandardised (the training scaler is applied here).
+    offset : np.ndarray, optional
+        Log of the PPML prediction of each row, in thousands of USD (hybrid network).
+
+    Returns
+    -------
+    mu : np.ndarray
+        Predicted expected flows, in thousands of USD.
+    """
+    # Standardise with the training means and sds (no refit: no information from X leaks in);
+    # float32 to match the dtype of the network weights
+    X_t = torch.tensor(fit["scaler"].transform(X), dtype=torch.float32)
+
+    # Hybrid network: PPML offset on the scale of the rescaled target, log(mu_ppml / s) = log(mu_ppml) - log(s)
+    off = 0 if offset is None else torch.tensor(np.asarray(offset) - np.log(fit["s"]), dtype=torch.float32)
+
+    # Forward pass in evaluation mode (no backpropagation here, just inference task)
+    fit["net"].eval()
+    with torch.no_grad():
+        # Index a = log E[X/s | x]; squeeze turns shape (n, 1) into (n,) so the offset adds row by row
+        index = fit["net"](X_t).squeeze(1) + off
+
+    # Inverse link and back to thousands of USD: mu = s * exp(a), an estimate of E[X | x] in levels
+    return fit["s"] * torch.exp(index).numpy()
+
+
+def train_network(X_tr: pd.DataFrame, y_tr: pd.Series, depth: int, width: int,
+              weight_decay: float, epochs: int, seed: int,
+              X_val: pd.DataFrame | None = None, y_val: pd.Series | None = None,
+              offset_tr: np.ndarray | None = None, offset_val: np.ndarray | None = None,
+              batch_size: int = 256, lr: float = 1e-3,
+              max_norm: float = 1.0) -> tuple[dict, pd.DataFrame]:
+    """Train a Poisson network by mini-batch Adam and record the deviance after each epoch.
+
+    Parameters
+    ----------
+    X_tr : pd.DataFrame
+        Training features, unstandardised.
+    y_tr : pd.Series
+        Training flows, in thousands of USD.
+    depth : int
+        Number of hidden layers.
+    width : int
+        Neurons per hidden layer.
+    weight_decay : float
+        Weight decay of Adam (0: no penalty).
+    epochs : int
+        Number of passes over the training rows.
+    seed : int
+        Seed of the initialisation and of the mini-batch shuffling.
+    X_val : pd.DataFrame, optional
+        Validation features; if given, the validation deviance is recorded after each epoch.
+    y_val : pd.Series, optional
+        Validation flows.
+    offset_tr : np.ndarray, optional
+        Log of the PPML prediction of each training row (hybrid network).
+    offset_val : np.ndarray, optional
+        Log of the PPML prediction of each validation row (hybrid network).
+    batch_size : int, default 256
+        Mini-batch size.
+    lr : float, default 1e-3
+        Learning rate of Adam.
+    max_norm : float, default 1.0
+        Gradient clipping threshold.
+
+    Returns
+    -------
+    fit : dict
+        {"net": fitted network, "scaler": training StandardScaler, "s": target scale}.
+    curve : pd.DataFrame
+        One row per epoch: epoch, train_dev and (if validation data) val_dev,
+        mean Poisson deviances in thousands of USD.
+    """
+    torch.manual_seed(seed)  # covers the initialisation and the DataLoader shuffling
+
+    # Standardise with the training rows only; divide the target by its mean
+    scaler = StandardScaler().fit(X_tr)
+    s = y_tr.mean()
+    X_t = torch.tensor(scaler.transform(X_tr), dtype=torch.float32)
+    y_t = torch.tensor(y_tr.values / s, dtype=torch.float32)
+    off_t = (torch.zeros(len(y_t)) if offset_tr is None
+             else torch.tensor(np.asarray(offset_tr) - np.log(s), dtype=torch.float32))
+
+    # Mini-batches reshuffled at every epoch; each row keeps its offset
+    loader = torch.utils.data.DataLoader(torch.utils.data.TensorDataset(X_t, y_t, off_t),
+                                         batch_size=batch_size, shuffle=True)
+
+    net = build_network(X_t.shape[1], depth, width)
+    criterion = nn.PoissonNLLLoss(log_input=True, full=False)  # mean of exp(a) - y a
+    optimizer = optim.Adam(net.parameters(), lr=lr, weight_decay=weight_decay)  # adds the ridge-penalty gradient
+    fit = {"net": net, "scaler": scaler, "s": s}
+
+    curve = []
+    for epoch in range(epochs):
+        # One pass over the training rows in random mini-batches (indices reshuffled at every epoch)
+        net.train()
+        perm = torch.randperm(len(y_t))
+        for i in range(0, len(y_t), batch_size):
+            idx = perm[i:i + batch_size]
+            optimizer.zero_grad()                                              # erase previous gradients
+            loss = criterion(net(X_t[idx]).squeeze(1) + off_t[idx], y_t[idx])  # forward pass and loss
+            loss.backward()                                                    # backpropagation
+            nn.utils.clip_grad_norm_(net.parameters(), max_norm)               # cap the gradient norm
+            optimizer.step()                                                   # one Adam step
+
+        # Deviances in thousands of USD after this epoch (learning curves, choice of epochs)
+        row = {"epoch": epoch + 1,
+               "train_dev": mean_poisson_deviance(y_tr, predict_network(fit, X_tr, offset_tr))}
+        if X_val is not None:
+            row["val_dev"] = mean_poisson_deviance(y_val, predict_network(fit, X_val, offset_val))
+        curve.append(row)
+    return fit, pd.DataFrame(curve)
+
+
+def cv_network(
+    X_tr: pd.DataFrame,
+    y_tr: pd.Series,
+    folds: list[tuple[np.ndarray, np.ndarray]],
+    feats: list[str],
+    grid: list[dict],
+    epochs: list[int],
+    batch_size: int = 4096,
+    max_norm: float = 1.0,
+    ppml_feats: list[str] | None = None,
+    seed: int | None = None
+    ) -> pd.DataFrame:
+    """Validation deviance of each (hyperparameters, number of epochs) candidate, averaged over folds.
+
+    Parameters
+    ----------
+    X_tr : pd.DataFrame
+        Training features (with iso3_o, iso3_d if folds were built from them).
+    y_tr : pd.Series
+        Training flows, in thousands of USD.
+    folds : list[tuple[np.ndarray, np.ndarray]]
+        (train, validation) row positions of each fold, from design_folds.
+    feats : list[str]
+        Features of the spec.
+    grid : list[dict]
+        Hyperparameter candidates, with keys among depth, width, weight_decay, lr.
+    epochs : list[int]
+        Numbers of epochs compared, all scored from one training of max(epochs) epochs.
+    batch_size : int, default 4096
+        Mini-batch size (fixed).
+    max_norm : float, default 1.0
+        Gradient clipping threshold (fixed).
+    ppml_feats : list[str], optional
+        PPML features of the hybrid starting point, re-estimated in each fold.
+    seed : int, optional
+        Seed of the initialisation and of the mini-batch shuffling.
+
+    Returns
+    -------
+    cv : pd.DataFrame
+        One row per (candidate, epochs): mean and std over folds of the validation deviance,
+        mean training deviance (train_mean), hyperparameter values.
+    """
+    curves = []
+    t0 = time.time()
+    for k, (tr, va) in enumerate(folds):
+        X_a, X_v, y_a, y_v = X_tr.iloc[tr], X_tr.iloc[va], y_tr.iloc[tr], y_tr.iloc[va]
+        # Hybrid: PPML on the fold's training rows only, so validation pairs stay unseen
+        m_a, m_v = ppml_log_pred(X_a, y_a, [X_a, X_v], ppml_feats) if ppml_feats else (None, None)
+        for c, p in enumerate(grid):
+            # One training of max(epochs) epochs gives the validation deviance after every epoch
+            _, curve = train_network(X_a[feats], y_a, **p, epochs=max(epochs), seed=seed,
+                                     X_val=X_v[feats], y_val=y_v, offset_tr=m_a, offset_val=m_v,
+                                     batch_size=batch_size, max_norm=max_norm)
+            curves.append(curve.assign(cand=c, fold=k))
+        print(f"fold {k + 1}/{len(folds)} done ({time.time() - t0:.0f} s)")
+    return (
+        pd.concat(curves)
+        .query("epoch in @epochs")
+        .rename(columns={"epoch": "epochs"})
+        .groupby(["cand", "epochs"])
+        .agg(mean=("val_dev", "mean"), std=("val_dev", "std"), train_mean=("train_dev", "mean"))
+        .reset_index()
+        .join(pd.DataFrame(grid), on="cand")  # hyperparameter values of each candidate
+    )
+
+
+def fit_pred_network(
+    split: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]],
+    specs: dict[str, tuple[str, list[str]]],
+    grids: dict[str, tuple[dict[str, list], list[int]]],
+    ppml_specs: dict[str, list[str]] | None = None,
+    batch_size: int = 4096,
+    max_norm: float = 1.0,
+    n_folds: int = 5,
+    seed: int | None = None,
+    cv_dir: Path | None = None,
+    run_cv: bool = True
+    ) -> tuple[dict[str, pd.DataFrame], dict[str, dict], dict[str, np.ndarray]]:
+    """Tune a Poisson network by design-specific CV (or reload the CV), refit on the training set and predict the test set.
+
+    Parameters
+    ----------
+    split : dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]
+        Design -> (X_train, X_test, y_train, y_test), as returned by make_splits.
+    specs : dict[str, tuple[str, list[str]]]
+        Specification name -> (design, feature list).
+    grids : dict[str, tuple[dict[str, list], list[int]]]
+        Design -> (hyperparameters -> values, numbers of epochs compared). B and C must have
+        the same grid: B and C specs with the same features and PPML start share one CV and one fit.
+    ppml_specs : dict[str, list[str]], optional
+        Specification name -> PPML features of the starting point (hybrid network).
+    batch_size : int, default 4096
+        Mini-batch size (fixed).
+    max_norm : float, default 1.0
+        Gradient clipping threshold (fixed).
+    n_folds : int, default 5
+        Number of CV folds.
+    seed : int, optional
+        Seed for the folds, the initialisation and the shuffling.
+    cv_dir : Path, optional
+        Folder of the CV tables, one CSV per spec, written as soon as each CV is done.
+    run_cv : bool, default True
+        Rerun every CV; if False, reload the specs already saved in cv_dir and run only the missing ones.
+
+    Returns
+    -------
+    cvs : dict[str, pd.DataFrame]
+        CV table of each spec: one row per (candidate, epochs), as returned by cv_network.
+    fits : dict[str, dict]
+        Network refitted with the best candidate on the whole training set (output of train_network).
+    preds : dict[str, np.ndarray]
+        Test predictions of each spec, in thousands of USD.
+    """
+    if cv_dir is not None:
+        cv_dir.mkdir(parents=True, exist_ok=True)
+    cvs, fits, preds, cv_cache, fit_cache = {}, {}, {}, {}, {}
+    for name, (design, feats) in specs.items():
+        param_grid, epochs = grids[design]
+        X_tr, X_te, y_tr, _ = split[design]
+        ppml_feats = ppml_specs[name] if ppml_specs else None
+
+        # Reload a saved CV, or run it once per (training set, features, PPML start) and save it at once
+        key = ("BC" if design in ("B", "C") else design, tuple(feats), tuple(ppml_feats or ()))
+        path = cv_dir / f"cv_{name}.csv" if cv_dir is not None else None
+        if not run_cv and path is not None and path.exists():
+            cvs[name] = pd.read_csv(path)
+        else:
+            if key not in cv_cache:
+                print(f"CV {name}")
+                folds = design_folds(X_tr, design, n_folds, seed)  # built on iso3_o, iso3_d
+                cv_cache[key] = cv_network(X_tr, y_tr, folds, feats, list(ParameterGrid(param_grid)), epochs,
+                                           batch_size, max_norm, ppml_feats, seed)
+            cvs[name] = cv_cache[key]
+            if path is not None:
+                cvs[name].to_csv(path, index=False)  # a later crash keeps this spec
+
+        # Best (candidate, epochs), hyperparameters back to int where integer (depth, width)
+        best = cvs[name].loc[cvs[name]["mean"].idxmin()]
+        hp = {k: int(best[k]) if float(best[k]).is_integer() else float(best[k]) for k in param_grid}
+
+        # Refit on the whole training set for the selected number of epochs (once for B and C)
+        m_tr, m_te = ppml_log_pred(X_tr, y_tr, [X_tr, X_te], ppml_feats) if ppml_feats else (None, None)
+        if key not in fit_cache:
+            fit_cache[key], _ = train_network(X_tr[feats], y_tr, **hp, epochs=int(best["epochs"]), seed=seed,
+                                              offset_tr=m_tr, batch_size=batch_size, max_norm=max_norm)
+        fits[name] = fit_cache[key]
+        preds[name] = predict_network(fits[name], X_te[feats], m_te)
+    return cvs, fits, preds
+
+def network_summary(fits: dict[str, dict]) -> pd.DataFrame:
+    """Layer sizes and number of parameters of each fitted network.
+
+    Parameters
+    ----------
+    fits : dict[str, dict]
+        Specification name -> output of train_network.
+
+    Returns
+    -------
+    summary : pd.DataFrame
+        One row per spec: layers (e.g. "36 → 64 → 64 → 1") and n_params (weights and biases).
+    """
+    rows = {}
+    for name, fit in fits.items():
+        linears = [layer for layer in fit["net"] if isinstance(layer, nn.Linear)]
+        sizes = [linears[0].in_features] + [layer.out_features for layer in linears]  # (m_0, ..., m_L, 1)
+        rows[name] = {"layers": " → ".join(map(str, sizes)),
+                      "n_params": sum(p.numel() for p in fit["net"].parameters())}
+    return pd.DataFrame(rows).T
+
+
+def plot_cv_curve(cv: pd.DataFrame, title: str) -> go.Figure:
+    """Training and validation deviance against epochs for the selected candidate, averaged over folds.
+
+    Parameters
+    ----------
+    cv : pd.DataFrame
+        CV table of one spec, as returned by cv_network.
+    title : str
+        Figure title.
+
+    Returns
+    -------
+    fig : go.Figure
+        Two lines (training, validation); dashed vertical line at the selected number of epochs.
+    """
+    best = cv.loc[cv["mean"].idxmin()]
+    curve = (
+        cv.query("cand == @best.cand")
+        .melt(id_vars="epochs", value_vars=["train_mean", "mean"], var_name="set", value_name="deviance")
+        .replace({"set": {"train_mean": "training", "mean": "validation"}})
+    )
+    fig = px.line(curve, x="epochs", y="deviance", color="set", log_y=True, title=title,
+                  labels={"deviance": "Mean Poisson deviance (thousands of USD)", "epochs": "epoch", "set": ""})
+    fig.add_vline(x=best["epochs"])  # early stopping: minimum of the validation curve
+    return fig
