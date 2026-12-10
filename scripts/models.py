@@ -1359,25 +1359,45 @@ def fit_pred_network(
         preds[name], probs[name] = predict_network(fits[name], X_te[feats], m_te, return_prob=True)
     return (cvs, fits, preds, probs) if two_part else (cvs, fits, preds)
 
-def network_summary(fits: dict[str, dict]) -> pd.DataFrame:
-    """Layer sizes and number of parameters of each fitted network.
+def network_summary(fits: dict[str, dict], X: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Layer sizes, number of parameters and share of dead neurons of each fitted network.
 
     Parameters
     ----------
     fits : dict[str, dict]
         Specification name -> output of train_network.
+    X : dict[str, pd.DataFrame]
+        Specification name -> training features (with the id columns for embeddings).
 
     Returns
     -------
     summary : pd.DataFrame
-        One row per spec: layers (e.g. "36 → 64 → 64 → 1") and n_params (weights and biases).
+        One row per spec: layers (e.g. "36 → 64 → 64 → 1"), n_params, and dead_share, the share
+        of hidden neurons whose output is 0 on every training row.
     """
     rows = {}
     for name, fit in fits.items():
         linears = [layer for layer in fit["net"].modules() if isinstance(layer, nn.Linear)]
         sizes = [linears[0].in_features] + [layer.out_features for layer in linears]  # (m_0, ..., m_L, 1)
-        rows[name] = {"layers": " → ".join(map(str, sizes)),
-                      "n_params": sum(p.numel() for p in fit["net"].parameters())}
+
+        # Record, for each ReLU layer, the neurons positive on at least one training row
+        alive = []
+        hooks = [m.register_forward_hook(lambda _m, _inp, out: alive.append((out > 0).any(dim=0)))
+                 for m in fit["net"].modules() if isinstance(m, nn.ReLU)]
+
+        # Same input as in predict_network: standardised features, then the ids unchanged
+        num = fit["scaler"].feature_names_in_
+        X_t = torch.tensor(np.column_stack([fit["scaler"].transform(X[name][num]), X[name][fit["ids"]]]),
+                           dtype=torch.float32)
+        fit["net"].eval()
+        with torch.no_grad():
+            fit["net"](X_t)
+        for h in hooks:
+            h.remove()
+
+        rows[name] = {"layers": " -> ".join(map(str, sizes)),
+                      "n_params": sum(p.numel() for p in fit["net"].parameters()),
+                      "dead_share": 1 - torch.cat(alive).float().mean().item()}
     return pd.DataFrame(rows).T
 
 
