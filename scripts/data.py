@@ -11,6 +11,35 @@ from typing import List, Any
 def delete_irrelevant_columns(df : pd.DataFrame, columns : List[str]) -> pd.DataFrame :
     return df.drop(columns = columns)
 
+
+# Columns log-transformed into ln_<col> for the models
+LOG_COLS = (["dist", "distcap", "distw_harmonic", "distw_arithmetic"]
+            + [f"{v}_{s}" for v in ["gdp", "gdpcap", "entry_time", "entry_proc"] for s in ["o", "d"]])
+
+
+def build_model_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Model features from a preprocessed file (Preprocessed2019.csv or PreprocessedAveraged20172019.csv).
+
+    Adds, as in the method notebooks:
+    - ln_<col> for LOG_COLS;
+    - bilateral features gmt_diff, gatt_both, wto_both, eu_both;
+    - id_o, id_d: integer country codes (alphabetical order, same list for both sides) for embeddings;
+    - fe_o_<iso3>, fe_d_<iso3>: exporter and importer dummies, one reference country per side.
+    """
+    countries = np.sort(df["iso3_o"].unique())
+    out = (
+        df.join(np.log(df[LOG_COLS]).add_prefix("ln_"))
+        .assign(
+            gmt_diff=lambda d: (d["gmt_offset_2020_o"] - d["gmt_offset_2020_d"]).abs(),
+            gatt_both=lambda d: d["gatt_o"] * d["gatt_d"],
+            wto_both=lambda d: d["wto_o"] * d["wto_d"],
+            eu_both=lambda d: d["eu_o"] * d["eu_d"],
+            id_o=lambda d: pd.Categorical(d["iso3_o"], categories=countries).codes,
+            id_d=lambda d: pd.Categorical(d["iso3_d"], categories=countries).codes,
+        )
+    )
+    return out.join(pd.get_dummies(out[["iso3_o", "iso3_d"]], prefix=["fe_o", "fe_d"], drop_first=True, dtype=int))
+
 def impute_median(df: pd.DataFrame, columns: List[str], medians: pd.Series | None = None):
     if medians is None:                      # fitting: compute medians on this df (the training set)
         medians = df[columns].median()
