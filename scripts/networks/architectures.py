@@ -1,8 +1,9 @@
 """Network architectures: functions of the input tensor returning n_out output indices per row.
 
-To add an architecture (e.g. a learned skip connection):
-1. write a builder `my_builder(p, n_ids, hp, n_out, out_bias) -> nn.Module`
-   (p: number of numeric features, n_ids: number of countries, hp: hyperparameters);
+To add an architecture:
+1. write a builder `my_builder(p, n_ids, hp, n_out, out_bias, **extra) -> nn.Module`
+   (p: number of numeric features, n_ids: number of countries, hp: hyperparameters,
+   extra: architecture-specific inputs, e.g. the linear part of the skip network);
 2. register it in ARCHITECTURES;
 3. add a NetworkVariant using it in scripts/networks/variants.py.
 Its output weights should start at zero, so that training starts from the intercepts (or the offset).
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -61,13 +63,58 @@ class EmbeddingNetwork(nn.Module):
         return self.mlp(z0)
 
 
-# Parameters whose names start with this prefix are not penalised by the weight decay
-UNPENALISED_PREFIX = "emb_"
+class SkipNetwork(nn.Module):
+    """Learned skip connection: a linear index on the PPML features plus an MLP on all the features.
 
-Builder = Callable[[int, int, dict, int, "list[float] | None"], nn.Module]
+        a(x) = W z_lin + b + g(z),
+
+    z: standardised features, z_lin: the PPML features among them (columns `linear_idx`).
+    Unlike the hybrid network, where the PPML index is a fixed offset, W and b are trained together
+    with g. They start at `linear_weight` / `linear_bias` (the PPML estimates, in the network's
+    units, or zeros), and the MLP output weights start at zero, so training starts exactly at that
+    linear model. The linear part is not penalised by the weight decay; `anchor_penalty` measures how
+    far W has moved from its starting point (the training loss adds anchor/2 times it).
+    """
+
+    def __init__(self, p: int, linear_idx: list[int], depth: int, width: int, n_out: int = 1,
+                 out_bias: list[float] | None = None, linear_weight: np.ndarray | None = None,
+                 linear_bias: np.ndarray | None = None):
+        super().__init__()
+        # The MLP is built first, so that it gets exactly the random initialisation of the hybrid network
+        # (same seed): with a frozen linear part, the skip network then reproduces the hybrid, and the
+        # comparison of the two isolates the effect of training the linear part.
+        self.mlp = build_mlp(p, depth, width, n_out, out_bias=None)  # output weights and bias at 0
+        self.register_buffer("linear_idx", torch.tensor(linear_idx, dtype=torch.long))
+        rng = torch.get_rng_state()  # the default initialisation of this layer is overwritten below: restore
+        self.linear = nn.Linear(len(linear_idx), n_out)  # the generator so that the mini-batch order is the
+        torch.set_rng_state(rng)                         # hybrid's too
+        w0 = torch.zeros(n_out, len(linear_idx)) if linear_weight is None else \
+            torch.tensor(np.asarray(linear_weight), dtype=torch.float32).reshape(n_out, len(linear_idx))
+        b0 = torch.tensor(np.asarray(linear_bias if linear_bias is not None else (out_bias or [0.0] * n_out)),
+                          dtype=torch.float32).reshape(n_out)
+        with torch.no_grad():
+            self.linear.weight.copy_(w0)
+            self.linear.bias.copy_(b0)
+        self.register_buffer("linear_weight0", w0.clone())  # anchor of the penalty
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x[:, self.linear_idx]) + self.mlp(x)
+
+    def anchor_penalty(self) -> torch.Tensor:
+        """Squared distance of the linear weights from their starting point (intercepts excluded)."""
+        return ((self.linear.weight - self.linear_weight0) ** 2).sum()
+
+
+# Parameters whose names start with one of these prefixes are not penalised by the weight decay:
+# embeddings (like PPML fixed effects) and the linear part of the skip network (like PPML coefficients)
+UNPENALISED_PREFIX = ("emb_", "linear.")
+
+Builder = Callable[..., nn.Module]
 
 ARCHITECTURES: dict[str, Builder] = {
-    "mlp": lambda p, n_ids, hp, n_out, out_bias: build_mlp(p, hp["depth"], hp["width"], n_out, out_bias),
-    "embedding": lambda p, n_ids, hp, n_out, out_bias: EmbeddingNetwork(
+    "mlp": lambda p, n_ids, hp, n_out, out_bias, **_: build_mlp(p, hp["depth"], hp["width"], n_out, out_bias),
+    "embedding": lambda p, n_ids, hp, n_out, out_bias, **_: EmbeddingNetwork(
         p, n_ids, hp["emb_dim"], hp["depth"], hp["width"], n_out, out_bias),
+    "skip": lambda p, n_ids, hp, n_out, out_bias, linear_idx, linear_weight=None, linear_bias=None, **_: SkipNetwork(
+        p, linear_idx, hp["depth"], hp["width"], n_out, out_bias, linear_weight, linear_bias),
 }

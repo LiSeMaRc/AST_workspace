@@ -3,14 +3,15 @@
 Modules, from low to high level:
 - inputs.py        feature scaling, target rescaling, ids and offsets -> tensors (InputEncoder)
 - heads.py         one-part Poisson head / two-part head: loss and inverse link
-- architectures.py MLP and embedding network (registry ARCHITECTURES)
-- variants.py      named model variants: architecture x head x PPML start (registry VARIANTS)
+- architectures.py MLP, embedding network, skip network (registry ARCHITECTURES)
+- variants.py      named model variants: architecture x head x PPML start / trained linear part (registry VARIANTS)
 - training.py      train_network (mini-batch Adam) -> FittedNetwork.predict
 - tuning.py        design-specific CV, selection, refit (tune_fit_predict), fixed refits (fit_predict_fixed)
 - diagnostics.py   network_summary, learning curves, country embeddings
 """
-from scripts.networks.architectures import ARCHITECTURES, EmbeddingNetwork, build_mlp
-from scripts.networks.diagnostics import country_embeddings, embedding_pca, network_summary, plot_cv_curve
+from scripts.networks.architectures import ARCHITECTURES, EmbeddingNetwork, SkipNetwork, build_mlp
+from scripts.networks.diagnostics import (country_embeddings, embedding_pca, linear_part_table, network_summary,
+                                          plot_cv_curve)
 from scripts.networks.heads import PoissonHead, TwoPartHead
 from scripts.networks.inputs import InputEncoder
 from scripts.networks.training import FittedNetwork, TrainSettings, train_network

@@ -84,3 +84,26 @@ def embedding_pca(emb: pd.DataFrame, n_components: int = 2) -> pd.DataFrame:
         out.append(pd.concat([d[["side", "iso3"]], pcs], axis=1)
                    .assign(var_share=(s[:n_components] ** 2).sum() / (s ** 2).sum()))
     return pd.concat(out)
+
+
+def linear_part_table(fit: FittedNetwork) -> pd.DataFrame:
+    """Linear part of a skip network: starting (PPML) and trained coefficients, in the raw features' units.
+
+    Columns: start, trained, change (trained - start), and rel_change (change / |start|).
+    With a two-part head, one block per output ("participation", "positive flow").
+    The coefficients are not gravity elasticities once trained: the MLP can also carry linear effects.
+    """
+    net = fit.net
+    if not hasattr(net, "linear_idx"):
+        raise TypeError("linear_part_table needs a network of the 'skip' architecture.")
+    idx = net.linear_idx.numpy()
+    feats = [fit.encoder.numeric_cols[i] for i in idx]
+    sd = fit.encoder.scaler.scale_[idx]
+    w0, w = net.linear_weight0.numpy(), net.linear.weight.detach().numpy()
+    outputs = ["log flow"] if w.shape[0] == 1 else ["participation", "positive flow"]
+    blocks = {}
+    for k, out in enumerate(outputs):
+        start, trained = w0[k] / sd, w[k] / sd
+        blocks[out] = pd.DataFrame({"start": start, "trained": trained, "change": trained - start,
+                                    "rel_change": (trained - start) / np.abs(start)}, index=feats)
+    return pd.concat(blocks, names=["output", "feature"]) if len(blocks) > 1 else blocks[outputs[0]]
