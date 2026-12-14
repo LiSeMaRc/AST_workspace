@@ -43,6 +43,9 @@ SCALE_FREE = ["D2", "rmsle", "spearman", "auc_trade"]
 GAP_METRICS = {"poisson_dev": "Poisson deviance (relative gap)", "rmsle": "RMSLE",
                "spearman": "Spearman", "auc_trade": "AUC"}
 GAP_FORMATS = {"poisson_dev": ".0%", "D2": ".3f", "rmsle": ".2f", "spearman": ".3f", "auc_trade": ".3f"}
+# Gain heatmaps: the project's diverging palette reversed, so better than the baseline (positive) is teal
+# and worse (negative) is burgundy. config.DIV itself stays teal -> burgundy for the correlation maps.
+GAIN_SCALE = DIV[::-1]
 
 
 # ===========================================================
@@ -202,7 +205,7 @@ def plot_gap_heatmap(metrics: pd.DataFrame, metric: str = "poisson_dev", baselin
                      models: list[str] | None = None, title: str | None = None, level: str = "seed") -> go.Figure:
     """Split-by-split gap with the baseline for one metric. Rows: design · model, columns: splits.
 
-    Diverging scale centred on 0 (white = same as the baseline), in the project's diverging palette.
+    Diverging scale centred on 0: teal = better than the baseline, burgundy = worse, light grey = same.
     """
     gaps = gaps_by_split(metrics, baseline)[metric]
     if models is not None:
@@ -213,7 +216,7 @@ def plot_gap_heatmap(metrics: pd.DataFrame, metric: str = "poisson_dev", baselin
     mat.index = [f"{d} · {m}" for d, m in mat.index]
     bound = np.nanmax(np.abs(mat.to_numpy()))
     fmt = GAP_FORMATS.get(metric, ".3f")
-    fig = px.imshow(mat, text_auto=fmt, aspect="auto", color_continuous_scale=DIV, range_color=[-bound, bound],
+    fig = px.imshow(mat, text_auto=fmt, aspect="auto", color_continuous_scale=GAIN_SCALE, range_color=[-bound, bound],
                     title=title or f"{GAP_METRICS.get(metric, metric)}: gap with {baseline} (positive = better)",
                     labels={"x": "", "y": "", "color": ""})
     fig.update_xaxes(type="category", side="top", tickprefix=f"{level.replace('_', ' ')} ")

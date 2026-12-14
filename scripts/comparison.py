@@ -29,9 +29,9 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from scripts.config import COLORWAY, DIV, OUTPUT_DIR, SEED
+from scripts.config import COLORWAY, OUTPUT_DIR, SEED
 from scripts.evaluation import compare_to_baseline, plot_gaps
-from scripts.robustness import (GAP_FORMATS, GAP_METRICS, format_gap_summary, gap_summary, gaps_by_split,
+from scripts.robustness import (GAIN_SCALE, GAP_FORMATS, GAP_METRICS, format_gap_summary, gap_summary, gaps_by_split,
                                 plot_gap_summary)
 
 METHOD_ORDER = ["Interpretable", "Ensemble", "Boosting", "Neural network"]
@@ -288,7 +288,8 @@ def plot_gain_heatmap(metrics: pd.DataFrame, metric: str = "poisson_dev", baseli
                       title: str | None = None) -> go.Figure:
     """Every model x design: gain over the baseline on one metric (main split, or mean of per-split gaps).
 
-    Rows grouped by class, columns = designs; white = same as the baseline. Blank = not run in that design.
+    Rows grouped by class, columns = designs; teal = better than the baseline, burgundy = worse,
+    light grey = same. Blank = not run in that design.
     """
     methods = model_methods(metrics)
     flat = metrics.droplevel("method")
@@ -304,7 +305,7 @@ def plot_gain_heatmap(metrics: pd.DataFrame, metric: str = "poisson_dev", baseli
 
     fmt = GAP_FORMATS.get(metric, ".3f")
     bound = np.nanmax(np.abs(mat.to_numpy()))
-    fig = px.imshow(mat, text_auto=fmt, aspect="auto", color_continuous_scale=DIV, range_color=[-bound, bound],
+    fig = px.imshow(mat, text_auto=fmt, aspect="auto", color_continuous_scale=GAIN_SCALE, range_color=[-bound, bound],
                     title=title or f"{GAP_METRICS.get(metric, metric)}: gain over {baseline} (positive = better)",
                     labels={"x": "", "y": "", "color": ""})
     fig.update_xaxes(side="top")
