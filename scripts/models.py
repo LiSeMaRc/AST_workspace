@@ -715,7 +715,7 @@ def cv_best(
     specs : dict[str, tuple[str, list[str]]]
         Specification name -> (design, feature list).
     grids : dict[str, tuple[dict[str, list], list[int]]]
-        Design -> (hyperparameter grid, numbers of trees), as passed to fit_pred_boost.
+        Design (or spec name, which takes precedence) -> (hyperparameter grid, numbers of trees).
     iter_col : str, default "n_trees"
         Column of the iteration count ("epochs" for networks).
     n_folds : int, default 5
@@ -730,7 +730,7 @@ def cv_best(
     rows = {}
     for name, cv in cvs.items():
         best = cv.loc[cv["mean"].idxmin()]
-        grid, n_trees = grids[specs[name][0]]
+        grid, n_trees = grids[name] if name in grids else grids[specs[name][0]]  # per-spec grid, else per design
         space = {**grid, iter_col: n_trees}
         edges = [p for p, v in space.items()
                  if len(v) > 1 and best[p] in (min(v), max(v)) and best[p] != NATURAL_BOUNDS.get(p)]

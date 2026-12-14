@@ -15,7 +15,16 @@ from scripts.traintestsplit import design_folds
 
 Split = dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]]  # design -> (X_tr, X_te, y_tr, y_te)
 Specs = dict[str, tuple[str, list[str]]]                                   # spec name -> (design, features)
-Grids = dict[str, tuple[dict[str, list], list[int]]]                       # design -> (grid, epochs compared)
+Grids = dict[str, tuple[dict[str, list], list[int]]]  # design (or spec name) -> (grid, epochs compared)
+
+
+def grid_of(grids: Grids, name: str, design: str) -> tuple[dict[str, list], list[int]]:
+    """Grid of a spec: grids[spec name] if given, else grids[design]. B and C must share their grid."""
+    return grids[name] if name in grids else grids[design]
+
+
+def _linear_feats(variant: NetworkVariant, ppml_feats: list[str] | None) -> list[str] | None:
+    return ppml_feats if variant.linear_start is not None else None
 
 
 @dataclass
@@ -58,7 +67,8 @@ def cross_validate(X: pd.DataFrame, y: pd.Series, folds: list[tuple[np.ndarray, 
         m_a, m_v = variant.offsets(X_a, y_a, [X_a, X_v], ppml_feats)
         for c, hp in enumerate(grid):
             _, curve = train_network(X_a[feats], y_a, variant, hp, max(epochs), seed, settings,
-                                     offset=m_a, X_val=X_v[feats], y_val=y_v, offset_val=m_v)
+                                     offset=m_a, X_val=X_v[feats], y_val=y_v, offset_val=m_v,
+                                     linear_feats=_linear_feats(variant, ppml_feats))
             curves.append(curve.assign(cand=c, fold=k))
         print(f"fold {k + 1}/{len(folds)} done ({time.time() - t0:.0f} s)")
     return (
@@ -86,7 +96,7 @@ def selected_hps(cvs: dict[str, pd.DataFrame], specs: Specs, grids: Grids) -> di
     """Spec name -> selected hyperparameters, with the number of epochs under the key "epochs"."""
     out = {}
     for name, cv in cvs.items():
-        hp, epochs = best_candidate(cv, list(grids[specs[name][0]][0]))
+        hp, epochs = best_candidate(cv, list(grid_of(grids, name, specs[name][0])[0]))
         out[name] = {**hp, "epochs": epochs}
     return out
 
@@ -114,16 +124,17 @@ def tune_fit_predict(split: Split, specs: Specs, grids: Grids, variant: NetworkV
     ----------
     split : design -> (X_train, X_test, y_train, y_test), as returned by make_splits.
     specs : spec name -> (design, features).
-    grids : design -> (hyperparameter grid, numbers of epochs compared). B and C must share their grid.
+    grids : design (or spec name, which takes precedence) -> (hyperparameter grid, numbers of epochs
+        compared). B and C must share their grid.
     variant : network variant (see VARIANTS).
-    ppml_specs : spec name -> PPML features of the starting point (hybrid variants only).
+    ppml_specs : spec name -> PPML features: fixed starting point (hybrid) or trained linear part (skip).
     cv_dir : folder of the CV tables (one CSV per spec). run_cv=False reloads the saved ones.
     """
     if cv_dir is not None:
         cv_dir.mkdir(parents=True, exist_ok=True)
     res, cv_cache, fit_cache = NetworkResults(), {}, {}
     for name, (design, feats) in specs.items():
-        grid, epochs = grids[design]
+        grid, epochs = grid_of(grids, name, design)
         X_tr, X_te, y_tr, _ = split[design]
         ppml_feats = ppml_specs[name] if ppml_specs else None
         key = training_set_key(design, feats, ppml_feats)
@@ -136,7 +147,8 @@ def tune_fit_predict(split: Split, specs: Specs, grids: Grids, variant: NetworkV
 
         m_tr, m_te = variant.offsets(X_tr, y_tr, [X_tr, X_te], ppml_feats)
         if key not in fit_cache:
-            fit_cache[key], _ = train_network(X_tr[feats], y_tr, variant, hp, n_epochs, seed, settings, offset=m_tr)
+            fit_cache[key], _ = train_network(X_tr[feats], y_tr, variant, hp, n_epochs, seed, settings, offset=m_tr,
+                                              linear_feats=_linear_feats(variant, ppml_feats))
         res.fits[name] = fit_cache[key]
         res.preds[name], prob = res.fits[name].predict(X_te[feats], m_te, return_prob=True)
         if prob is not None:
@@ -174,6 +186,6 @@ def fit_predict_fixed(split: Split, specs: Specs, hps: dict[str, dict], variant:
         if key not in cache:
             hp = {k: v for k, v in hps[name].items() if k != "epochs"}
             cache[key], _ = train_network(X_tr[feats], y_tr, variant, hp, hps[name]["epochs"], seed, settings,
-                                          offset=m_tr)
+                                          offset=m_tr, linear_feats=_linear_feats(variant, ppml_feats))
         preds[name] = cache[key].predict(X_te[feats], m_te)
     return preds

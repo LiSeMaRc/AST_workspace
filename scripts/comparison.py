@@ -56,7 +56,7 @@ ROBUSTNESS_FILES: dict[str, list[str]] = {
 DESIGN_ORDER = ["A", "A + FE", "A + FE + unil.", "B", "C"]
 REFERENCE_GREYS = ["#4d4d4d", "#8c8c8c", "#bdbdbd", "#d9d9d9"]  # "Best <class>" bars, in METHOD_ORDER
 # The notebook's own models: the project colours without its grey, plus two shades of the sequential palette
-OWN_COLOURS = [c for c in COLORWAY if c != "#8c8c8c"] + ["#b0506f", "#4a1a4f"]
+OWN_COLOURS = [c for c in COLORWAY if c != "#8c8c8c"] + ["#b0506f", "#4a1a4f", "#ecbfca"]
 
 
 def reference_name(method: str) -> str:

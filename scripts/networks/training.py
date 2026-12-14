@@ -55,17 +55,46 @@ class FittedNetwork:
         return (mu, p) if return_prob else mu
 
 
-def make_optimizer(net: nn.Module, lr: float, weight_decay: float) -> optim.Adam:
-    """Adam with weight decay on every parameter except embeddings (unpenalised, like PPML fixed effects)."""
-    penalised = [p for n, p in net.named_parameters() if not n.startswith(UNPENALISED_PREFIX)]
-    free = [p for n, p in net.named_parameters() if n.startswith(UNPENALISED_PREFIX)]
-    groups = [{"params": penalised}] + ([{"params": free, "weight_decay": 0.0}] if free else [])
+def make_optimizer(net: nn.Module, lr: float, weight_decay: float, lr_linear: float | None = None) -> optim.Adam:
+    """Adam with weight decay on every parameter except embeddings and the linear part of skip networks.
+
+    lr_linear : learning rate of the linear part of a skip network (default: lr). Adam moves every
+        weight by about its learning rate at each step whatever the size of the gradient, so a smaller
+        rate keeps the PPML part from being shaken by the mini-batch noise.
+    """
+    named = list(net.named_parameters())
+    penalised = [p for n, p in named if not n.startswith(UNPENALISED_PREFIX)]
+    emb = [p for n, p in named if n.startswith("emb_")]
+    linear = [p for n, p in named if n.startswith("linear.")]
+    groups = [{"params": penalised}]
+    if emb:
+        groups.append({"params": emb, "weight_decay": 0.0})
+    if linear:
+        groups.append({"params": linear, "weight_decay": 0.0, **({"lr": lr_linear} if lr_linear is not None else {})})
     return optim.Adam(groups, lr=lr, weight_decay=weight_decay)
 
 
+def clip_gradients(net: nn.Module, max_norm: float) -> None:
+    """Gradient clipping (total norm of the gradients at most max_norm).
+
+    Skip networks: the MLP and the linear part are clipped separately. Otherwise the gradient of the
+    linear part (large with many dummies or a strong anchor) would shrink the MLP's update, and the
+    MLP would not be trained as in the hybrid network.
+    """
+    if hasattr(net, "linear") and hasattr(net, "mlp"):
+        nn.utils.clip_grad_norm_(net.mlp.parameters(), max_norm)
+        nn.utils.clip_grad_norm_(net.linear.parameters(), max_norm)
+    else:
+        nn.utils.clip_grad_norm_(net.parameters(), max_norm)
+
+
 def run_epoch(net: nn.Module, head: Head, optimizer: optim.Optimizer, X: torch.Tensor, y: torch.Tensor,
-              offset: torch.Tensor | float, settings: TrainSettings) -> None:
-    """One pass over the rows in random mini-batches, reshuffled at every epoch."""
+              offset: torch.Tensor | float, settings: TrainSettings, anchor: float = 0.0) -> None:
+    """One pass over the rows in random mini-batches, reshuffled at every epoch.
+
+    anchor > 0 (skip networks): adds anchor/2 * ||W - W_0||^2 to each mini-batch loss, which pulls the
+    linear part back towards its starting point (gradient anchor * (W - W_0), as Adam's weight decay).
+    """
     net.train()
     perm = torch.randperm(len(y))
     for i in range(0, len(y), settings.batch_size):
@@ -73,15 +102,18 @@ def run_epoch(net: nn.Module, head: Head, optimizer: optim.Optimizer, X: torch.T
         optimizer.zero_grad()
         off = offset[idx] if torch.is_tensor(offset) else offset
         loss = head.loss(net(X[idx]) + off, y[idx])
+        if anchor > 0:
+            loss = loss + 0.5 * anchor * net.anchor_penalty()
         loss.backward()
-        nn.utils.clip_grad_norm_(net.parameters(), settings.max_norm)
+        clip_gradients(net, settings.max_norm)
         optimizer.step()
 
 
 def train_network(X: pd.DataFrame, y: pd.Series, variant: NetworkVariant, hp: dict, epochs: int, seed: int,
                   settings: TrainSettings = TrainSettings(), offset: np.ndarray | None = None,
                   X_val: pd.DataFrame | None = None, y_val: pd.Series | None = None,
-                  offset_val: np.ndarray | None = None) -> tuple[FittedNetwork, pd.DataFrame]:
+                  offset_val: np.ndarray | None = None,
+                  linear_feats: list[str] | None = None) -> tuple[FittedNetwork, pd.DataFrame]:
     """Train one network of a given variant and hyperparameters.
 
     Parameters
@@ -93,6 +125,7 @@ def train_network(X: pd.DataFrame, y: pd.Series, variant: NetworkVariant, hp: di
     seed : seeds the initialisation and the mini-batch shuffling.
     offset, offset_val : hybrid starting point on the training / validation rows (from variant.offsets).
     X_val, y_val : if given (and settings.record_curve), the validation deviance is recorded per epoch.
+    linear_feats : PPML features of the trained linear part (skip variants only), among the columns of X.
 
     Returns
     -------
@@ -108,14 +141,21 @@ def train_network(X: pd.DataFrame, y: pd.Series, variant: NetworkVariant, hp: di
         off_t = torch.zeros(len(y_t), head.n_out)
 
     n_ids = int(X[list(variant.id_cols)].max().max()) + 1 if variant.id_cols else 0
+    extra = {}
+    if variant.linear_start is not None:
+        if not linear_feats:
+            raise ValueError("A skip variant needs the features of its linear part (ppml_specs).")
+        extra = variant.linear_part(X, y, linear_feats, encoder, head)
+    starts_at_linear_model = offset is not None or "linear_weight" in extra
     net = variant.build(encoder.n_numeric, n_ids, hp,
-                        head, head.initial_bias(y.values, has_offset=offset is not None))
-    optimizer = make_optimizer(net, lr=hp.get("lr", 1e-2), weight_decay=hp["weight_decay"])
+                        head, head.initial_bias(y.values, has_offset=starts_at_linear_model), **extra)
+    optimizer = make_optimizer(net, lr=hp.get("lr", 1e-2), weight_decay=hp["weight_decay"],
+                               lr_linear=hp.get("lr_linear"))
     fit = FittedNetwork(net, encoder, head)
 
     curve = []
     for epoch in range(epochs):
-        run_epoch(net, head, optimizer, X_t, y_t, off_t, settings)
+        run_epoch(net, head, optimizer, X_t, y_t, off_t, settings, anchor=hp.get("anchor", 0.0))
         if settings.record_curve:
             row = {"epoch": epoch + 1, "train_dev": mean_poisson_deviance(y, fit.predict(X, offset))}
             if X_val is not None:
