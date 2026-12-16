@@ -12,35 +12,80 @@ def delete_irrelevant_columns(df : pd.DataFrame, columns : List[str]) -> pd.Data
     return df.drop(columns = columns)
 
 
-# Columns log-transformed into ln_<col> for the models
+#========================================================
+# Model variables (preprocessing): written into the preprocessed CSVs
+#========================================================
+
+# Skewed positive variables, entered in logs (ln_<col>): elasticities in PPML
 LOG_COLS = (["dist", "distcap", "distw_harmonic", "distw_arithmetic"]
             + [f"{v}_{s}" for v in ["gdp", "gdpcap", "entry_time", "entry_proc"] for s in ["o", "d"]])
 
 
-def build_model_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Model features from a preprocessed file (Preprocessed2019.csv or PreprocessedAveraged20172019.csv).
+def add_model_variables(df: pd.DataFrame) -> pd.DataFrame:
+    """Variables shared by every model, computed row by row (no parameter learned from the data).
 
-    Adds, as in the method notebooks:
+    Adds:
     - ln_<col> for LOG_COLS;
-    - bilateral features gmt_diff, gatt_both, wto_both, eu_both;
-    - id_o, id_d: integer country codes (alphabetical order, same list for both sides) for embeddings;
-    - fe_o_<iso3>, fe_d_<iso3>: exporter and importer dummies, one reference country per side.
+    - bilateral versions of unilateral variables that matter through the pair:
+      gmt_diff (time difference, hours), gatt_both, wto_both, eu_both (1 if both countries are members).
+
+    Missing values stay missing: they are imputed later, with training medians, in each train/test split.
     """
-    countries = np.sort(df["iso3_o"].unique())
-    out = (
+    return (
         df.join(np.log(df[LOG_COLS]).add_prefix("ln_"))
         .assign(
             gmt_diff=lambda d: (d["gmt_offset_2020_o"] - d["gmt_offset_2020_d"]).abs(),
             gatt_both=lambda d: d["gatt_o"] * d["gatt_d"],
             wto_both=lambda d: d["wto_o"] * d["wto_d"],
             eu_both=lambda d: d["eu_o"] * d["eu_d"],
-            id_o=lambda d: pd.Categorical(d["iso3_o"], categories=countries).codes,
-            id_d=lambda d: pd.Categorical(d["iso3_d"], categories=countries).codes,
         )
     )
-    return out.join(pd.get_dummies(out[["iso3_o", "iso3_d"]], prefix=["fe_o", "fe_d"], drop_first=True, dtype=int))
 
-def impute_median(df: pd.DataFrame, columns: List[str], medians: pd.Series | None = None):
+
+# Feature sets, chosen in the descriptive statistics (redundancy clusters)
+# Parsimonious set: one variable per redundancy cluster (unregularised PPML)
+BILATERAL = ["ln_dist", "gmt_diff", "comrelig", "diplo_disagreement",
+             "contig", "comlang_off", "comleg_posttrans", "transition_legalchange",
+             "col_dep_ever", "sibling_ever", "fta_wto", "wto_both", "eu_both"]
+UNILATERAL = [f"{v}_{s}" for v in ["ln_gdp", "ln_gdpcap", "ln_entry_time"] for s in ["o", "d"]]
+FEATURES = BILATERAL + UNILATERAL
+
+# Full set: all features except exact identities (regularised models, trees, networks)
+BILATERAL_FULL = BILATERAL + ["ln_distcap", "ln_distw_harmonic", "ln_distw_arithmetic",
+                              "comlang_ethno", "col45", "col_dep", "comcol", "sibling",
+                              "heg_o", "heg_d", "fta_wto_raw", "gatt_both"]
+UNILATERAL_FULL = UNILATERAL + [f"{v}_{s}" for v in ["ln_entry_proc", "gatt"] for s in ["o", "d"]]
+FEATURES_FULL = BILATERAL_FULL + UNILATERAL_FULL
+
+
+#========================================================
+# Country encodings (model side: each model uses its own)
+#========================================================
+
+CTY = ["iso3_o", "iso3_d"]  # country codes: categorical features in boosting
+IDS = ["id_o", "id_d"]      # integer country ids: embeddings of the networks
+
+
+def add_country_encodings(df: pd.DataFrame) -> pd.DataFrame:
+    """Exporter and importer encodings used by the fixed-effect specifications (design A).
+
+    Adds:
+    - id_o, id_d: integer country codes (alphabetical order, same list for both sides) for embeddings;
+    - fe_o_<iso3>, fe_d_<iso3>: exporter and importer dummies, one reference country per side.
+    """
+    countries = np.sort(df["iso3_o"].unique())
+    out = df.assign(
+        id_o=lambda d: pd.Categorical(d["iso3_o"], categories=countries).codes,
+        id_d=lambda d: pd.Categorical(d["iso3_d"], categories=countries).codes,
+    )
+    return out.join(pd.get_dummies(out[CTY], prefix=["fe_o", "fe_d"], drop_first=True, dtype=int))
+
+
+def fe_columns(df: pd.DataFrame) -> list[str]:
+    """Exporter and importer dummies added by add_country_encodings."""
+    return [c for c in df.columns if c.startswith(("fe_o_", "fe_d_"))]
+
+def impute_median(df: pd.DataFrame, columns: List[str], medians: pd.Series | None = None) -> tuple[pd.DataFrame, pd.Series]:
     if medians is None:                      # fitting: compute medians on this df (the training set)
         medians = df[columns].median()
     flags = df[columns].isna().add_suffix("_impute_flag")
