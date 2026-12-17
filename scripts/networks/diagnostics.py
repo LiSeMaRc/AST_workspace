@@ -1,6 +1,7 @@
 """Inspection of fitted networks: size, dead neurons, learning curves, country embeddings."""
 from __future__ import annotations
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -70,8 +71,9 @@ def country_embeddings(fit: FittedNetwork, countries: np.ndarray) -> pd.DataFram
 def embedding_pca(emb: pd.DataFrame, n_components: int = 2) -> pd.DataFrame:
     """Principal components of the country vectors, side by side (exporter, importer).
 
-    The raw dimensions are not identified (any rotation can be undone by the first layer), but
-    distances between countries are: PCA keeps them as far as possible in 2 dimensions.
+    The raw dimensions are not identified: the first hidden layer can undo any invertible linear map of
+    the vectors, so only their relative positions can be read, not their coordinates. PCA keeps the
+    directions along which the countries differ most.
     Returns emb[["side", "iso3"]] with columns pc1, pc2, ... and the share of variance in `attrs`.
     """
     out = []
@@ -84,6 +86,140 @@ def embedding_pca(emb: pd.DataFrame, n_components: int = 2) -> pd.DataFrame:
         out.append(pd.concat([d[["side", "iso3"]], pcs], axis=1)
                    .assign(var_share=(s[:n_components] ** 2).sum() / (s ** 2).sum()))
     return pd.concat(out)
+
+
+def orient_by_size(pca: pd.DataFrame, size: dict[str, pd.Series]) -> pd.Series:
+    """Flip the sign of pc1 on each side so that it increases with the country's size (in place).
+
+    The sign of a principal component is arbitrary. size : side -> trade or GDP by ISO3 code (levels).
+    Returns the correlation of pc1 with log size on each side, after the flip.
+    """
+    r = {}
+    for side, s in size.items():
+        rows = pca["side"] == side
+        corr = np.corrcoef(pca.loc[rows, "pc1"], np.log(s.reindex(pca.loc[rows, "iso3"])))[0, 1]
+        if corr < 0:
+            pca.loc[rows, "pc1"] *= -1
+        r[side] = abs(corr)
+    return pd.Series(r, name="corr_pc1_log_size")
+
+
+def embedding_neighbours(emb: pd.DataFrame, side: str, countries: list[str], k: int = 5) -> pd.DataFrame:
+    """The k nearest countries of each country in `countries`, in the full embedding space (Euclidean)."""
+    d = emb[emb["side"] == side].set_index("iso3").filter(like="dim_")
+    out = {}
+    for c in countries:
+        dist = ((d - d.loc[c]) ** 2).sum(axis=1).drop(c)
+        out[c] = dist.nsmallest(k).index.tolist()
+    return pd.DataFrame(out, index=[f"{i + 1}" for i in range(k)]).T.rename_axis("country")
+
+
+def _place_labels(ax, xy: np.ndarray, texts: list, offset_pt: float = 3.0) -> None:
+    """Greedy label placement, so that labels overlap neither each other nor the dots.
+
+    Each label tries 8 positions around its point, at increasing distances; the position with the
+    least overlap wins (overlaps with other labels weigh 10 times more than with dots). Labels moved
+    away from their point get a thin leader line.
+    """
+    fig = ax.figure
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    to_px = fig.dpi / 72
+    pts = ax.transData.transform(xy)
+    dots = []
+    for col in ax.collections:
+        r = np.sqrt(col.get_sizes()[0]) / 2 * to_px  # marker radius in pixels
+        dots += [np.array([x - r, y - r, x + r, y + r]) for x, y in ax.transData.transform(col.get_offsets())]
+    dots = np.array(dots)
+    directions = [(1, 1, "left", "bottom"), (-1, 1, "right", "bottom"), (1, -1, "left", "top"),
+                  (-1, -1, "right", "top"), (1.4, 0, "left", "center"), (-1.4, 0, "right", "center"),
+                  (0, 1.4, "center", "bottom"), (0, -1.4, "center", "top")]
+
+    def overlap(box, others):
+        if len(others) == 0:
+            return 0.0
+        o = np.asarray(others)
+        w = np.clip(np.minimum(box[2], o[:, 2]) - np.maximum(box[0], o[:, 0]), 0, None)
+        h = np.clip(np.minimum(box[3], o[:, 3]) - np.maximum(box[1], o[:, 1]), 0, None)
+        return float((w * h).sum())
+
+    placed = []
+    for (x, y), t in zip(pts, texts):
+        best = None
+        for radius in (1, 2.5, 4.5):
+            for dx, dy, ha, va in directions:
+                pos = (x + dx * radius * offset_pt * to_px, y + dy * radius * offset_pt * to_px)
+                t.set_position(ax.transData.inverted().transform(pos))
+                t.set_ha(ha), t.set_va(va)
+                bb = t.get_window_extent(renderer)
+                box = np.array([bb.x0 - 1, bb.y0 - 1, bb.x1 + 1, bb.y1 + 1])
+                cost = 10 * overlap(box, placed) + overlap(box, dots) + radius  # prefer close positions
+                if best is None or cost < best[0]:
+                    best = (cost, pos, ha, va, box, radius)
+            if best[0] < 3:  # free position at this distance: stop
+                break
+        _, pos, ha, va, box, radius = best
+        t.set_position(ax.transData.inverted().transform(pos))
+        t.set_ha(ha), t.set_va(va)
+        placed.append(box)
+        if radius > 1:
+            ax.annotate("", xy=ax.transData.inverted().transform((x, y)),
+                        xytext=ax.transData.inverted().transform(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)),
+                        arrowprops=dict(arrowstyle="-", color="#9a9994", lw=0.5, shrinkA=6, shrinkB=3), zorder=1)
+
+
+def plot_embedding_pca(pca: pd.DataFrame, side: str, groups: dict[str, list[str]],
+                       references: list[str] = (), size_label: str = "country size") -> plt.Figure:
+    """Static figure for the report: one side's country vectors on their first two principal components.
+
+    pca : output of embedding_pca, with pc1 oriented by orient_by_size.
+    groups : legend name -> ISO3 codes, highlighted in colour and labelled (at most 3 groups).
+    references : ISO3 codes labelled in grey, for orientation (their dots are a darker grey).
+    """
+    if len(groups) > 3:
+        raise ValueError("At most 3 highlighted groups: more colours cannot be told apart on a scatter plot.")
+    colours = ["#257de0", "#f47230", "#00b894"]
+    text, muted, context, line = "#191919", "#666666", "#c4c4c1", "#9a9994"
+    d = pca[pca["side"] == side].set_index("iso3")
+    shares = _component_shares(d)
+    in_group = {c for cs in groups.values() for c in cs}
+
+    with plt.rc_context({"font.size": 9, "axes.edgecolor": line, "axes.labelcolor": text,
+                         "xtick.color": muted, "ytick.color": muted}):
+        fig, ax = plt.subplots(figsize=(6.3, 3.9))
+        rest = d.drop(index=[c for c in in_group | set(references) if c in d.index])
+        ax.scatter(rest["pc1"], rest["pc2"], s=16, color=context, edgecolor="white", linewidth=0.6, zorder=2,
+                   label="Other countries")
+        ref = d.loc[list(references)]  # labelled for orientation: a darker grey, so the label finds its dot
+        ax.scatter(ref["pc1"], ref["pc2"], s=16, color="#8c8c8c", edgecolor="white", linewidth=0.6, zorder=2)
+        labelled, texts = [], []
+        for (name, cs), col in zip(groups.items(), colours):
+            g = d.loc[cs]
+            ax.scatter(g["pc1"], g["pc2"], s=30, color=col, edgecolor="white", linewidth=0.8, zorder=3, label=name)
+            for c in cs:
+                labelled.append(d.loc[c, ["pc1", "pc2"]].to_numpy(float))
+                texts.append(ax.text(0, 0, c, fontsize=8, color=text, zorder=4))
+        for c in references:
+            labelled.append(d.loc[c, ["pc1", "pc2"]].to_numpy(float))
+            texts.append(ax.text(0, 0, c, fontsize=7.5, color=muted, zorder=4))
+
+        x_label = f"PC1 ({shares[0]:.0%} of variance)" + (f": {size_label}  →" if size_label else "")
+        ax.set_xlabel(x_label)
+        ax.set_ylabel(f"PC2 ({shares[1]:.0%} of variance)")
+        ax.grid(axis="y", color="#eeeeec", lw=0.8, zorder=0)
+        for s in ("top", "right"):
+            ax.spines[s].set_visible(False)
+        ax.legend(loc="lower left", frameon=False, fontsize=8, handletextpad=0.3, borderaxespad=0.2)
+        fig.tight_layout()
+        _place_labels(ax, np.array(labelled), texts)
+    return fig
+
+
+def _component_shares(d: pd.DataFrame) -> np.ndarray:
+    """Shares of variance of pc1, pc2 recovered from the scores (the scores are u * s, so their variances are s²/n)."""
+    var = d.filter(regex=r"^pc\d+$").var(axis=0).to_numpy()
+    total = d["var_share"].iloc[0]  # share of the total variance carried by the components kept
+    return var / var.sum() * total
 
 
 def linear_part_table(fit: FittedNetwork) -> pd.DataFrame:

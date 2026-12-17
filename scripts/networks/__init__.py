@@ -7,11 +7,11 @@ Modules, from low to high level:
 - variants.py      named model variants: architecture x head x PPML start / trained linear part (registry VARIANTS)
 - training.py      train_network (mini-batch Adam) -> FittedNetwork.predict
 - tuning.py        design-specific CV, selection, refit (tune_fit_predict), fixed refits (fit_predict_fixed)
-- diagnostics.py   network_summary, learning curves, country embeddings
+- diagnostics.py   network_summary, learning curves, country embeddings (PCA figure, nearest neighbours)
 """
 from scripts.networks.architectures import ARCHITECTURES, EmbeddingNetwork, SkipNetwork, build_mlp
-from scripts.networks.diagnostics import (country_embeddings, embedding_pca, linear_part_table, network_summary,
-                                          plot_cv_curve)
+from scripts.networks.diagnostics import (country_embeddings, embedding_neighbours, embedding_pca, linear_part_table,
+                                          network_summary, orient_by_size, plot_cv_curve, plot_embedding_pca)
 from scripts.networks.heads import PoissonHead, TwoPartHead
 from scripts.networks.inputs import InputEncoder
 from scripts.networks.training import FittedNetwork, TrainSettings, train_network
