@@ -19,6 +19,10 @@ Typical use, in the boosting notebook:
     reference_table("Boosting")                                              # which variant leads where
 
 Conclusion (all classes): leaders_table(), plot_leaders(), plot_gain_heatmap(load_metrics(robustness=True)).
+
+A design run by a single class (CLASS_DESIGNS: A + FE + unil., boosting only) appears only in that class's
+comparisons (with_references, reference_table with method="Boosting"). Everywhere else, including the
+conclusion, it is left out; load_metrics(for_method="Boosting") keeps it.
 """
 from __future__ import annotations
 
@@ -54,6 +58,8 @@ ROBUSTNESS_FILES: dict[str, list[str]] = {
     "Neural network": ["meth4_neural_networks/nn_metrics_robustness_seeds.csv"],
 }
 DESIGN_ORDER = ["A", "A + FE", "A + FE + unil.", "B", "C"]
+# Designs run by a single class -> that class. They are shown only in its own comparisons (for_method).
+CLASS_DESIGNS = {"A + FE + unil.": "Boosting"}
 REFERENCE_GREYS = ["#4d4d4d", "#8c8c8c", "#bdbdbd", "#d9d9d9"]  # "Best <class>" bars, in METHOD_ORDER
 # The notebook's own models: the project colours without its grey, plus two shades of the sequential palette
 OWN_COLOURS = [c for c in COLORWAY if c != "#8c8c8c"] + ["#b0506f", "#4a1a4f", "#ecbfca"]
@@ -62,6 +68,11 @@ OWN_COLOURS = [c for c in COLORWAY if c != "#8c8c8c"] + ["#b0506f", "#4a1a4f", "
 def reference_name(method: str) -> str:
     """Model name of the reference series of a class, e.g. "Best boosting"."""
     return f"Best {method.lower()}"
+
+
+def hidden_designs(for_method: str | None) -> list[str]:
+    """Designs left out of the comparisons drawn for `for_method`: those run only by another class."""
+    return [d for d, owner in CLASS_DESIGNS.items() if owner != for_method]
 
 
 def previous_methods(method: str | None) -> list[str]:
@@ -80,11 +91,14 @@ def _read(path: Path, model: str | None, index: list[str]) -> pd.DataFrame:
 
 
 def load_metrics(robustness: bool = False, seed: int = SEED, output_dir: Path = OUTPUT_DIR,
-                 methods: list[str] | None = None, verbose: bool = True) -> pd.DataFrame:
+                 methods: list[str] | None = None, verbose: bool = True,
+                 for_method: str | None = None) -> pd.DataFrame:
     """Saved test metrics of every class, index (method, model, design), or (seed, method, model, design).
 
     A model reported by several files (PPML is refitted as the baseline in several notebooks) is kept
     once. PPML is always attributed to the first class (interpretable models).
+    for_method: class whose comparisons the metrics are for. Designs run only by another class
+    (CLASS_DESIGNS) are left out; None (the conclusion) leaves out every such design.
     """
     index = ["seed", "model", "design"] if robustness else ["model", "design"]
     frames = []
@@ -101,6 +115,7 @@ def load_metrics(robustness: bool = False, seed: int = SEED, output_dir: Path = 
     out = pd.concat(frames)
     out = out[~out.index.duplicated(keep="first")]
     out.loc[out.index.get_level_values("model") == BASELINE, "method"] = METHOD_ORDER[0]
+    out = out[~out.index.get_level_values("design").isin(hidden_designs(for_method))]
     out = out.set_index("method", append=True)
     return out.reorder_levels((["seed"] if robustness else []) + ["method", "model", "design"])
 
@@ -146,6 +161,7 @@ def class_leaders(robust: pd.DataFrame | None = None, methods: list[str] | None 
 
 def reference_table(method: str | None = None, robust: pd.DataFrame | None = None) -> pd.DataFrame:
     """Which variant is "Best <class>" in each design, for the classes before `method` (all if None)."""
+    robust = load_metrics(robustness=True, verbose=False, for_method=method) if robust is None else robust
     leaders = class_leaders(robust, previous_methods(method))
     return (leaders["model"].unstack("design")
             .rename(index=reference_name).rename_axis(index="reference", columns="design"))
@@ -158,8 +174,8 @@ def best_so_far(method: str | None, robustness: bool = False, metrics: pd.DataFr
     "Best <class>" takes, in each design, the rows of that class's leader (class_leaders).
     Index (model, design), or (seed, model, design) if robustness. No method level.
     """
-    robust = load_metrics(robustness=True, verbose=False) if robust is None else robust
-    metrics = (robust if robustness else load_metrics(verbose=False)) if metrics is None else metrics
+    robust = load_metrics(robustness=True, verbose=False, for_method=method) if robust is None else robust
+    metrics = (robust if robustness else load_metrics(verbose=False, for_method=method)) if metrics is None else metrics
     flat = metrics.droplevel("method")
     leaders = class_leaders(robust, previous_methods(method)).reset_index()
     parts = [flat.xs(BASELINE, level="model", drop_level=False)] if include_baseline else []
