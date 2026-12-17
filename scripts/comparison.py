@@ -301,12 +301,12 @@ def plot_leaders(robustness: bool = True, title: str | None = None) -> go.Figure
 
 
 def plot_gain_heatmap(metrics: pd.DataFrame, metric: str = "poisson_dev", baseline: str = BASELINE,
-                      title: str | None = None, show_sd: bool = True) -> go.Figure:
+                      title: str | None = None, show_sd: bool = True, bold_best: bool = True) -> go.Figure:
     """Every model x design: gain over the baseline on one metric (main split, or mean of per-split gaps).
 
     Rows grouped by class, columns = designs; teal = better than the baseline, burgundy = worse,
     light grey = same. Blank = not run in that design. Across splits, each cell reads "mean (sd)" if
-    show_sd; the colour is set by the mean only.
+    show_sd; the colour is set by the mean only. bold_best: the largest gain of each design is in bold.
     """
     methods = model_methods(metrics)
     flat = metrics.droplevel("method")
@@ -326,10 +326,17 @@ def plot_gain_heatmap(metrics: pd.DataFrame, metric: str = "poisson_dev", baseli
 
     fmt = GAP_FORMATS.get(metric, ".3f")
     text = None
-    if sd is not None and show_sd:  # "mean (sd)"; blank where the model was not run
+    if (sd is not None and show_sd) or bold_best:
+        # Cell labels: "mean (sd)" across splits, the value alone otherwise; blank where the model was not run
+        sds = sd.to_numpy() if sd is not None and show_sd else np.full(mat.shape, np.nan)
         text = [["" if pd.isna(v) else f"{v:{fmt}}" + ("" if pd.isna(s) else f" ({s:{fmt}})")
                  for v, s in zip(row_mean, row_sd)]
-                for row_mean, row_sd in zip(mat.to_numpy(), sd.to_numpy())]
+                for row_mean, row_sd in zip(mat.to_numpy(), sds)]
+        if bold_best:  # largest gain of each design (column), positive = better for every metric
+            for j, col in enumerate(mat.columns):
+                if mat[col].notna().any():
+                    i = mat.index.get_loc(mat[col].idxmax())
+                    text[i][j] = f"<b>{text[i][j]}</b>"
     bound = np.nanmax(np.abs(mat.to_numpy()))
     fig = px.imshow(mat, text_auto=fmt if text is None else False, aspect="auto", color_continuous_scale=GAIN_SCALE,
                     range_color=[-bound, bound],
